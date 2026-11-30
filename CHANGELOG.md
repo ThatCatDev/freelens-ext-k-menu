@@ -1,3 +1,15 @@
+# [2.0.0](https://github.com/ThatCatDev/freelens-ext-k-menu/compare/v1.0.3...v2.0.0) (2026-11-30)
+
+
+* feat!: require Freelens 2 ([3d59f0a](https://github.com/ThatCatDev/freelens-ext-k-menu/commit/3d59f0a642ec591eb1ded38b66af0a014117d842))
+
+
+### BREAKING CHANGES
+
+* requires Freelens >= 2.0.0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
 ## [1.0.3](https://github.com/ThatCatDev/freelens-ext-k-menu/compare/v1.0.2...v1.0.3) (2025-11-24)
 
 
