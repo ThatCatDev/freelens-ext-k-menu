@@ -21,17 +21,21 @@ K-Menu provides a fast, keyboard-driven command palette for navigating and manag
 
 ## Requirements
 
-- Freelens >= 1.6.0
+- Freelens >= 2.0.0. Freelens 2 changed the extension API, so K-Menu 1.x is for
+  Freelens 1.x only.
 
 ## Install
 
-To install open Freelens and go to Extensions (`ctrl`+`shift`+`E` or
-`cmd`+`shift`+`E`), and install `@thatcatdev/k-menu`.
+Open Freelens and go to Extensions (`ctrl`+`shift`+`E` or `cmd`+`shift`+`E`),
+and paste the URL of the latest `thatcatdev-k-menu-{version}.tgz` from the
+[Releases page](https://github.com/ThatCatDev/freelens-ext-k-menu/releases),
+or download it and drop the file into the window. Each release publishes a
+`.tgz.sha256` checksum next to the tarball, so Freelens verifies the download
+and enables the extension at once.
 
-or:
-
-Use a following URL in the browser:
-[freelens://app/extensions/install/%40thatcatdev%2Fk-menu](freelens://app/extensions/install/%40thatcatdev%2Fk-menu)
+It can also be installed from the
+[Package Manager](https://github.com/ThatCatDev/freelens-ext-package-manager)
+extension.
 
 ## Build from the source
 
@@ -39,31 +43,11 @@ You can build the extension using this repository.
 
 ### Prerequisites
 
-Use [NVM](https://github.com/nvm-sh/nvm) or
-[mise-en-place](https://mise.jdx.dev/) or
-[windows-nvm](https://github.com/coreybutler/nvm-windows) to install the
-required Node.js version.
-
-From the root of this repository:
+Use [mise-en-place](https://mise.jdx.dev/) to install the pinned Node.js and
+pnpm (see `mise.toml`), or install Node.js from `.nvmrc` and pnpm yourself:
 
 ```sh
-nvm install
-# or
 mise install
-# or
-winget install CoreyButler.NVMforWindows
-nvm install 22.16.0
-nvm use 22.16.0
-```
-
-Install Pnpm:
-
-```sh
-corepack install
-# or
-curl -fsSL https://get.pnpm.io/install.sh | sh -
-# or
-winget install pnpm.pnpm
 ```
 
 ### Build extension
@@ -74,19 +58,19 @@ pnpm build
 pnpm pack
 ```
 
-One script to build then pack the extension to test:
+`pnpm build` writes `dist/main.js`, `dist/renderer.js` and `dist/renderer.css`;
+`pnpm pack` makes the tarball, which you can install from the Extensions page.
+
+### Development loop
+
+In Freelens, install this checkout's **directory** from the Extensions page.
+Freelens registers it in place as a development install. Then run:
 
 ```sh
-pnpm pack:dev
+pnpm dev
 ```
 
-### Install built extension
-
-The tarball for the extension will be placed in the current directory. In
-Freelens, navigate to the Extensions list and provide the path to the tarball
-to be loaded, or drag and drop the extension tarball into the Freelens window.
-After loading for a moment, the extension should appear in the list of enabled
-extensions.
+Every rebuild reloads the extension in Freelens; there is nothing to restart.
 
 ### Check code statically
 
@@ -103,6 +87,8 @@ pnpm trunk:check
 and
 
 ```sh
+pnpm type:check
+pnpm test:unit
 pnpm build
 pnpm knip:check
 ```

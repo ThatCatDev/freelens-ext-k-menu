@@ -5,14 +5,24 @@
 
 import { Renderer } from "@freelensapp/extensions";
 import { KMenuPreferencesStore } from "../common/store";
+import { withPreferenceErrorBoundary } from "./components/error-boundary";
 import { KMenuPalette } from "./components/k-menu-palette";
 import { KMenuPreferenceHint, KMenuPreferenceInput } from "./preferences/k-menu-preference";
+import { K8sResourceService } from "./services/k8s-resource-service";
+import { LogsService } from "./services/logs-service";
+import { NavigationService } from "./services/navigation-service";
+import { matchesShortcut } from "./shortcut";
 
 export default class KMenuRenderer extends Renderer.LensExtension {
   private kMenuPalette: KMenuPalette | null = null;
 
+  // Aborted on deactivation, which removes every listener this instance added.
+  // Freelens v2 unloads and loads extensions without a restart.
+  private lifetime = new AbortController();
+
   async onActivate() {
     console.log("[K-MENU] Extension activating...");
+    this.lifetime = new AbortController();
     KMenuPreferencesStore.getInstanceOrCreate().loadExtension(this);
 
     // Initialize K-Menu palette
@@ -21,6 +31,8 @@ export default class KMenuRenderer extends Renderer.LensExtension {
 
   async onDeactivate() {
     console.log("[K-MENU] Extension deactivating...");
+    this.lifetime.abort();
+    KMenuPreferencesStore.resetInstance();
     if (this.kMenuPalette) {
       this.kMenuPalette.destroy();
       this.kMenuPalette = null;
@@ -32,7 +44,10 @@ export default class KMenuRenderer extends Renderer.LensExtension {
 
     // Wait for DOM to be ready
     if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", () => this.initKMenu());
+      document.addEventListener("DOMContentLoaded", () => this.initKMenu(), {
+        once: true,
+        signal: this.lifetime.signal,
+      });
       return;
     }
 
@@ -56,205 +71,177 @@ export default class KMenuRenderer extends Renderer.LensExtension {
 
   private setupIframeKeyboardForwarder() {
     // In iframes, listen for the keyboard shortcut and forward to parent
-    document.addEventListener("keydown", (event: KeyboardEvent) => {
-      const preferences = KMenuPreferencesStore.getInstanceOrCreate<KMenuPreferencesStore>();
+    const { signal } = this.lifetime;
 
-      if (!preferences.enabled) {
-        return;
-      }
+    document.addEventListener(
+      "keydown",
+      (event: KeyboardEvent) => {
+        const preferences = KMenuPreferencesStore.getInstanceOrCreate<KMenuPreferencesStore>();
 
-      // Check if this matches the K-Menu shortcut
-      const shortcut = preferences.keyboardShortcut || "Cmd+K";
-      if (this.matchesShortcut(event, shortcut)) {
-        console.log("[K-MENU] Keyboard shortcut detected in iframe, forwarding to parent");
-        event.preventDefault();
-        event.stopPropagation();
+        if (!preferences.enabled) {
+          return;
+        }
 
-        // Extract cluster ID from current hostname
-        const hostname = window.location.hostname;
-        const match = hostname.match(/^([a-f0-9]+)\.renderer\.freelens\.app$/);
-        const clusterId = match ? match[1] : null;
+        // Check if this matches the K-Menu shortcut
+        const shortcut = preferences.keyboardShortcut || "Cmd+K";
+        if (matchesShortcut(event, shortcut)) {
+          console.log("[K-MENU] Keyboard shortcut detected in iframe, forwarding to parent");
+          event.preventDefault();
+          event.stopPropagation();
 
-        // Send message to parent window to toggle K-Menu with cluster ID
-        window.parent.postMessage(
-          {
-            type: "k-menu-toggle",
-            clusterId: clusterId,
-          },
-          "*",
-        );
-      }
-    });
+          // Extract cluster ID from current hostname
+          const hostname = window.location.hostname;
+          const match = hostname.match(/^([a-f0-9]+)\.renderer\.freelens\.app$/);
+          const clusterId = match ? match[1] : null;
+
+          // Send message to parent window to toggle K-Menu with cluster ID
+          window.parent.postMessage(
+            {
+              type: "k-menu-toggle",
+              clusterId: clusterId,
+            },
+            "*",
+          );
+        }
+      },
+      { signal },
+    );
 
     // Listen for resource requests from parent window
-    window.addEventListener("message", async (event: MessageEvent) => {
-      // Handle get resources request
-      if (event.data?.type === "k-menu-get-resources") {
-        console.log("[K-MENU-IFRAME] Received resource request from parent");
-
-        try {
-          // Import the service dynamically to avoid loading it in main window
-          const { K8sResourceService } = await import("./services/k8s-resource-service");
-
-          // Fetch resources from stores (which ARE available in cluster iframe)
-          const resources = await K8sResourceService.getAllResources();
-
-          console.log(`[K-MENU-IFRAME] Sending ${resources.length} resources back to parent`);
-
-          // Send resources back to parent
-          event.source?.postMessage(
-            {
-              type: "k-menu-resources-response",
-              requestId: event.data.requestId,
-              resources: resources,
-            },
-            { targetOrigin: "*" } as any,
-          );
-        } catch (err) {
-          console.error("[K-MENU-IFRAME] Error fetching resources:", err);
-
-          // Send error back to parent
-          event.source?.postMessage(
-            {
-              type: "k-menu-resources-response",
-              requestId: event.data.requestId,
-              error: String(err),
-            },
-            { targetOrigin: "*" } as any,
-          );
+    window.addEventListener(
+      "message",
+      async (event: MessageEvent) => {
+        // Only the Freelens window that hosts this cluster frame may ask it to
+        // list, delete or open resources.
+        if (event.source !== window.parent) {
+          return;
         }
-        return;
-      }
 
-      // Handle delete resource request
-      if (event.data?.type === "k-menu-delete-resource") {
-        console.log("[K-MENU-IFRAME] Received delete request from parent");
+        // Handle get resources request
+        if (event.data?.type === "k-menu-get-resources") {
+          console.log("[K-MENU-IFRAME] Received resource request from parent");
 
-        try {
-          const { K8sResourceService } = await import("./services/k8s-resource-service");
+          try {
+            // Fetch resources from stores (which ARE available in cluster iframe)
+            const resources = await K8sResourceService.getAllResources();
 
-          // Delete the resource
-          await K8sResourceService.deleteResource(event.data.resource);
+            console.log(`[K-MENU-IFRAME] Sending ${resources.length} resources back to parent`);
 
-          console.log("[K-MENU-IFRAME] Resource deleted successfully");
+            // Send resources back to parent
+            event.source?.postMessage(
+              {
+                type: "k-menu-resources-response",
+                requestId: event.data.requestId,
+                resources: resources,
+              },
+              { targetOrigin: "*" } as any,
+            );
+          } catch (err) {
+            console.error("[K-MENU-IFRAME] Error fetching resources:", err);
 
-          // Send success response back to parent
-          event.source?.postMessage(
-            {
-              type: "k-menu-delete-response",
-              requestId: event.data.requestId,
-            },
-            { targetOrigin: "*" } as any,
-          );
-        } catch (err) {
-          console.error("[K-MENU-IFRAME] Error deleting resource:", err);
-
-          // Send error back to parent
-          event.source?.postMessage(
-            {
-              type: "k-menu-delete-response",
-              requestId: event.data.requestId,
-              error: String(err),
-            },
-            { targetOrigin: "*" } as any,
-          );
+            // Send error back to parent
+            event.source?.postMessage(
+              {
+                type: "k-menu-resources-response",
+                requestId: event.data.requestId,
+                error: String(err),
+              },
+              { targetOrigin: "*" } as any,
+            );
+          }
+          return;
         }
-        return;
-      }
 
-      // Handle navigate to resource request
-      if (event.data?.type === "k-menu-navigate-to-resource") {
-        console.log("[K-MENU-IFRAME] Received navigation request from parent:", event.data.resource);
+        // Handle delete resource request
+        if (event.data?.type === "k-menu-delete-resource") {
+          console.log("[K-MENU-IFRAME] Received delete request from parent");
 
-        try {
-          const { NavigationService } = await import("./services/navigation-service");
+          try {
+            // Delete the resource
+            await K8sResourceService.deleteResource(event.data.resource);
 
-          // Navigate to the resource (this happens in the iframe where navigation works)
-          NavigationService.navigateToResource(event.data.clusterId, event.data.resource);
+            console.log("[K-MENU-IFRAME] Resource deleted successfully");
 
-          console.log("[K-MENU-IFRAME] Navigation completed");
-        } catch (err) {
-          console.error("[K-MENU-IFRAME] Error navigating to resource:", err);
+            // Send success response back to parent
+            event.source?.postMessage(
+              {
+                type: "k-menu-delete-response",
+                requestId: event.data.requestId,
+              },
+              { targetOrigin: "*" } as any,
+            );
+          } catch (err) {
+            console.error("[K-MENU-IFRAME] Error deleting resource:", err);
+
+            // Send error back to parent
+            event.source?.postMessage(
+              {
+                type: "k-menu-delete-response",
+                requestId: event.data.requestId,
+                error: String(err),
+              },
+              { targetOrigin: "*" } as any,
+            );
+          }
+          return;
         }
-        return;
-      }
 
-      // Handle open logs request
-      if (event.data?.type === "k-menu-open-logs") {
-        console.log("[K-MENU-IFRAME] Received logs request from parent:", event.data.resource);
+        // Handle navigate to resource request
+        if (event.data?.type === "k-menu-navigate-to-resource") {
+          console.log("[K-MENU-IFRAME] Received navigation request from parent:", event.data.resource);
 
-        try {
-          const { LogsService } = await import("./services/logs-service");
+          try {
+            // Navigate to the resource (this happens in the iframe where navigation works)
+            NavigationService.navigateToResource(event.data.clusterId, event.data.resource);
 
-          // Open logs in the iframe where the log APIs work
-          await LogsService.openPodLogs(event.data.resource);
-
-          console.log("[K-MENU-IFRAME] Logs opened successfully");
-
-          // Send success response back to parent
-          event.source?.postMessage(
-            {
-              type: "k-menu-logs-response",
-              requestId: event.data.requestId,
-            },
-            { targetOrigin: "*" } as any,
-          );
-        } catch (err) {
-          console.error("[K-MENU-IFRAME] Error opening logs:", err);
-
-          // Send error back to parent
-          event.source?.postMessage(
-            {
-              type: "k-menu-logs-response",
-              requestId: event.data.requestId,
-              error: String(err),
-            },
-            { targetOrigin: "*" } as any,
-          );
+            console.log("[K-MENU-IFRAME] Navigation completed");
+          } catch (err) {
+            console.error("[K-MENU-IFRAME] Error navigating to resource:", err);
+          }
+          return;
         }
-        return;
-      }
-    });
+
+        // Handle open logs request
+        if (event.data?.type === "k-menu-open-logs") {
+          console.log("[K-MENU-IFRAME] Received logs request from parent:", event.data.resource);
+
+          try {
+            // Open logs in the iframe where the log APIs work
+            await LogsService.openPodLogs(event.data.resource);
+
+            console.log("[K-MENU-IFRAME] Logs opened successfully");
+
+            // Send success response back to parent
+            event.source?.postMessage(
+              {
+                type: "k-menu-logs-response",
+                requestId: event.data.requestId,
+              },
+              { targetOrigin: "*" } as any,
+            );
+          } catch (err) {
+            console.error("[K-MENU-IFRAME] Error opening logs:", err);
+
+            // Send error back to parent
+            event.source?.postMessage(
+              {
+                type: "k-menu-logs-response",
+                requestId: event.data.requestId,
+                error: String(err),
+              },
+              { targetOrigin: "*" } as any,
+            );
+          }
+          return;
+        }
+      },
+      { signal },
+    );
 
     console.log("[K-MENU] Iframe keyboard forwarder and resource handler set up");
   }
 
-  private matchesShortcut(event: KeyboardEvent, shortcut: string): boolean {
-    const parts = shortcut
-      .toLowerCase()
-      .split("+")
-      .map((p) => p.trim());
-    const key = parts[parts.length - 1];
-    const modifiers = parts.slice(0, -1);
-
-    if (event.key.toLowerCase() !== key) {
-      return false;
-    }
-
-    const hasCmd = modifiers.includes("cmd") || modifiers.includes("meta");
-    const hasCtrl = modifiers.includes("ctrl");
-    const hasAlt = modifiers.includes("alt");
-    const hasShift = modifiers.includes("shift");
-
-    const cmdPressed = event.metaKey || (hasCtrl && event.ctrlKey);
-    const ctrlPressed = event.ctrlKey;
-    const altPressed = event.altKey;
-    const shiftPressed = event.shiftKey;
-
-    if (hasCmd && !cmdPressed) return false;
-    if (hasCtrl && !ctrlPressed) return false;
-    if (hasAlt && !altPressed) return false;
-    if (hasShift && !shiftPressed) return false;
-
-    if (!hasCmd && (event.metaKey || (event.ctrlKey && !hasCtrl))) return false;
-    if (!hasCtrl && event.ctrlKey && !cmdPressed) return false;
-    if (!hasAlt && event.altKey) return false;
-    if (!hasShift && event.shiftKey) return false;
-
-    return true;
-  }
-
-  appPreferences = [
+  appPreferences: Renderer.LensExtension["appPreferences"] = [
     {
       title: "K-Menu",
       components: {
@@ -262,5 +249,5 @@ export default class KMenuRenderer extends Renderer.LensExtension {
         Hint: () => <KMenuPreferenceHint />,
       },
     },
-  ];
+  ].map((registration) => withPreferenceErrorBoundary(this, registration));
 }

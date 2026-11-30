@@ -33,7 +33,8 @@ export class NavigationService {
         try {
           // Try to access parent window's Renderer API
           const parentWindow = window.parent as any;
-          const parentRenderer = parentWindow?.LensExtensions?.Renderer;
+          // Freelens v2 publishes the extension API as FreelensExtensionApi.
+          const parentRenderer = parentWindow?.FreelensExtensionApi?.Renderer;
 
           if (parentRenderer?.Navigation?.navigate) {
             console.log(`[K-MENU] Using parent window's Navigation.navigate`);

@@ -35,8 +35,11 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
-      - name: Setup pnpm
-        run: corepack enable
+      - name: Set up mise
+        uses: jdx/mise-action@v5
+        with:
+          version: 2026.11.14 # datasource=github-releases depName=jdx/mise
+          install_args: pnpm
 
       - name: Get pnpm cache directory
         shell: bash

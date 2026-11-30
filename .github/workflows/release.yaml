@@ -23,14 +23,18 @@ jobs:
           persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: "lts/*"
+          node-version-file: .nvmrc
+          package-manager-cache: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      # pnpm comes from mise, at the version mise.toml pins, as in the other
+      # workflows.
+      - name: Set up mise
+        uses: jdx/mise-action@v5
         with:
-          version: 10.22.0
+          version: 2026.11.14 # datasource=github-releases depName=jdx/mise
+          install_args: pnpm
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -42,4 +46,4 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npx semantic-release
+        run: pnpm semantic-release

@@ -5,6 +5,7 @@
 import { Renderer } from "@freelensapp/extensions";
 import { KMenuPreferencesStore } from "../../common/store";
 import { NavigationService } from "../services/navigation-service";
+import { matchesShortcut } from "../shortcut";
 
 import type { K8sResource } from "../services/k8s-resource-service";
 
@@ -74,6 +75,12 @@ export class KMenuPalette {
 
   private activeIframeSource: Window | null = null;
 
+  // Aborted by destroy(), which removes the window and document listeners: in
+  // Freelens v2 the extension is unloaded and loaded again without a restart
+  // (disable, update, development reload), and a listener left behind would keep
+  // answering the shortcut for a palette that no longer exists.
+  private readonly lifetime = new AbortController();
+
   constructor() {
     this.setupKeyboardListener();
     this.setupMessageListener();
@@ -84,50 +91,58 @@ export class KMenuPalette {
 
   private setupMessageListener() {
     // Listen for messages from iframes
-    window.addEventListener("message", (event) => {
-      if (!event.data) return;
+    window.addEventListener(
+      "message",
+      (event) => {
+        if (!event.data) return;
 
-      switch (event.data.type) {
-        case "k-menu-toggle":
-          console.log("[K-MENU] Received toggle request from iframe");
-          // Remember which iframe requested the toggle (this is the active cluster context)
-          this.activeIframeSource = event.source as Window;
-          // Store the cluster ID from the message
-          if (event.data.clusterId) {
-            this.currentClusterId = event.data.clusterId;
-            console.log("[K-MENU] Cluster ID:", this.currentClusterId);
-          }
-          this.toggle();
-          break;
-      }
-    });
+        switch (event.data.type) {
+          case "k-menu-toggle":
+            console.log("[K-MENU] Received toggle request from iframe");
+            // Remember which iframe requested the toggle (this is the active cluster context)
+            this.activeIframeSource = event.source as Window;
+            // Store the cluster ID from the message
+            if (event.data.clusterId) {
+              this.currentClusterId = event.data.clusterId;
+              console.log("[K-MENU] Cluster ID:", this.currentClusterId);
+            }
+            this.toggle();
+            break;
+        }
+      },
+      { signal: this.lifetime.signal },
+    );
 
     // Track when iframes gain/lose focus to know which is active
-    window.addEventListener("blur", () => {
-      // When main window loses focus, check if an iframe gained focus
-      setTimeout(() => {
-        const activeElement = document.activeElement;
-        if (activeElement && activeElement.tagName === "IFRAME") {
-          console.log("[K-MENU] Iframe gained focus");
-          this.activeIframeSource = (activeElement as HTMLIFrameElement).contentWindow;
+    window.addEventListener(
+      "blur",
+      () => {
+        // When main window loses focus, check if an iframe gained focus
+        setTimeout(() => {
+          const activeElement = document.activeElement;
+          if (activeElement && activeElement.tagName === "IFRAME") {
+            console.log("[K-MENU] Iframe gained focus");
+            this.activeIframeSource = (activeElement as HTMLIFrameElement).contentWindow;
 
-          // Try to extract cluster ID from iframe's src URL
-          const iframe = activeElement as HTMLIFrameElement;
-          if (iframe.src) {
-            try {
-              const url = new URL(iframe.src);
-              const match = url.hostname.match(/^([a-f0-9]+)\.renderer\.freelens\.app$/);
-              if (match) {
-                this.currentClusterId = match[1];
-                console.log("[K-MENU] Extracted cluster ID from iframe:", this.currentClusterId);
+            // Try to extract cluster ID from iframe's src URL
+            const iframe = activeElement as HTMLIFrameElement;
+            if (iframe.src) {
+              try {
+                const url = new URL(iframe.src);
+                const match = url.hostname.match(/^([a-f0-9]+)\.renderer\.freelens\.app$/);
+                if (match) {
+                  this.currentClusterId = match[1];
+                  console.log("[K-MENU] Extracted cluster ID from iframe:", this.currentClusterId);
+                }
+              } catch (err) {
+                console.warn("[K-MENU] Failed to parse iframe URL:", err);
               }
-            } catch (err) {
-              console.warn("[K-MENU] Failed to parse iframe URL:", err);
             }
           }
-        }
-      }, 0);
-    });
+        }, 0);
+      },
+      { signal: this.lifetime.signal },
+    );
   }
 
   private async loadResourcesViaIPC(showLoading = true): Promise<void> {
@@ -416,65 +431,28 @@ export class KMenuPalette {
 
   private setupKeyboardListener() {
     console.log("[K-MENU] Setting up keyboard listener in main window");
-    document.addEventListener("keydown", (event: KeyboardEvent) => {
-      const preferences = KMenuPreferencesStore.getInstanceOrCreate<KMenuPreferencesStore>();
+    document.addEventListener(
+      "keydown",
+      (event: KeyboardEvent) => {
+        const preferences = KMenuPreferencesStore.getInstanceOrCreate<KMenuPreferencesStore>();
 
-      // Check if K-Menu is enabled
-      if (!preferences.enabled) {
-        return;
-      }
+        // Check if K-Menu is enabled
+        if (!preferences.enabled) {
+          return;
+        }
 
-      // Parse the keyboard shortcut
-      const shortcut = preferences.keyboardShortcut || "Cmd+K";
-      if (this.matchesShortcut(event, shortcut)) {
-        console.log("[K-MENU] Keyboard shortcut matched in main window:", shortcut);
-        event.preventDefault();
-        event.stopPropagation();
-        this.toggle();
-      }
-    });
+        // Parse the keyboard shortcut
+        const shortcut = preferences.keyboardShortcut || "Cmd+K";
+        if (matchesShortcut(event, shortcut)) {
+          console.log("[K-MENU] Keyboard shortcut matched in main window:", shortcut);
+          event.preventDefault();
+          event.stopPropagation();
+          this.toggle();
+        }
+      },
+      { signal: this.lifetime.signal },
+    );
     console.log("[K-MENU] Keyboard listener set up successfully");
-  }
-
-  private matchesShortcut(event: KeyboardEvent, shortcut: string): boolean {
-    // Parse shortcut like "Cmd+K", "Ctrl+Shift+P", etc.
-    const parts = shortcut
-      .toLowerCase()
-      .split("+")
-      .map((p) => p.trim());
-    const key = parts[parts.length - 1];
-    const modifiers = parts.slice(0, -1);
-
-    // Check if the key matches
-    if (event.key.toLowerCase() !== key) {
-      return false;
-    }
-
-    // Check modifiers
-    const hasCmd = modifiers.includes("cmd") || modifiers.includes("meta");
-    const hasCtrl = modifiers.includes("ctrl");
-    const hasAlt = modifiers.includes("alt");
-    const hasShift = modifiers.includes("shift");
-
-    // On Mac, Cmd is metaKey, on Windows/Linux it's usually Ctrl
-    const cmdPressed = event.metaKey || (hasCtrl && event.ctrlKey);
-    const ctrlPressed = event.ctrlKey;
-    const altPressed = event.altKey;
-    const shiftPressed = event.shiftKey;
-
-    // Match modifiers
-    if (hasCmd && !cmdPressed) return false;
-    if (hasCtrl && !ctrlPressed) return false;
-    if (hasAlt && !altPressed) return false;
-    if (hasShift && !shiftPressed) return false;
-
-    // Make sure no extra modifiers are pressed
-    if (!hasCmd && (event.metaKey || (event.ctrlKey && !hasCtrl))) return false;
-    if (!hasCtrl && event.ctrlKey && !cmdPressed) return false;
-    if (!hasAlt && event.altKey) return false;
-    if (!hasShift && event.shiftKey) return false;
-
-    return true;
   }
 
   private createDOM() {
@@ -2179,6 +2157,8 @@ export class KMenuPalette {
   }
 
   public destroy() {
+    this.lifetime.abort();
+
     // Clear debounce timer
     if (this.searchDebounceTimer !== null) {
       clearTimeout(this.searchDebounceTimer);
