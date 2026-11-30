@@ -1,5 +1,4 @@
 import { Renderer } from "@freelensapp/extensions";
-import { runInAction } from "mobx";
 
 export interface K8sResource {
   kind: string;
@@ -7,10 +6,89 @@ export interface K8sResource {
   namespace?: string;
   uid: string;
   apiVersion: string;
+  /** The API path of the object, as the host computes it, for opening its details. */
+  selfLink?: string;
 }
 
 // Export as KubeResource for backwards compatibility
 export type KubeResource = K8sResource;
+
+/**
+ * Stores left out of the search. Events are by far the largest list on a busy
+ * cluster (thousands of short-lived objects) and slow every refresh down, while
+ * nobody looks for one by name.
+ */
+const excludedStores = new Set(["eventStore"]);
+
+/** How long one store may take to list before it is skipped. */
+const storeTimeoutMs = 8000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
+
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+export function toResource(item: any, store: any): K8sResource | undefined {
+  if (!item?.metadata) {
+    return undefined;
+  }
+
+  let selfLink: string | undefined;
+
+  try {
+    selfLink = item.selfLink || undefined;
+  } catch {
+    // Not every object can compute one.
+  }
+
+  return {
+    kind: item.kind || store.api?.kind || "Unknown",
+    name: item.getName ? item.getName() : item.metadata.name,
+    namespace: (item.getNs ? item.getNs() : item.metadata.namespace) || undefined,
+    uid: item.getId ? item.getId() : item.metadata.uid,
+    apiVersion: item.apiVersion || store.api?.apiVersionWithGroup || "",
+    selfLink,
+  };
+}
+
+/**
+ * The store whose API serves `kind`, preferring the one of the same API
+ * version. Store names do not follow the kind ("podsStore", "configMapStore",
+ * "pvcStore"), so they are matched by their API's kind instead.
+ */
+export function findStoreForKind(K8sApi: Record<string, any>, kind: string, apiVersion?: string): any {
+  let fallback: any;
+
+  for (const key of Object.keys(K8sApi)) {
+    if (!key.endsWith("Store")) continue;
+
+    let store: any;
+
+    try {
+      store = K8sApi[key];
+    } catch {
+      continue;
+    }
+
+    if (store?.api?.kind !== kind) continue;
+    if (!apiVersion || store.api.apiVersionWithGroup === apiVersion) return store;
+    fallback ??= store;
+  }
+
+  return fallback;
+}
 
 /**
  * Service for managing K8s resources in the renderer process
@@ -18,12 +96,15 @@ export type KubeResource = K8sResource;
  */
 export class K8sResourceService {
   /**
-   * Fetch all K8s resources from available stores
-   * This should only be called when in a cluster iframe context
+   * Fetch the resources of every store of the cluster. Only call this in a
+   * cluster frame, where the stores exist.
+   *
+   * The stores are listed in parallel, each with its own time limit, so one
+   * slow or failing API (an aggregated API that is down, say) costs at most
+   * that limit instead of holding up the rest. `api.list()` without a
+   * namespace lists all namespaces, whatever the namespace filter of the UI.
    */
   static async getAllResources(): Promise<K8sResource[]> {
-    console.log("[K-MENU-SERVICE] getAllResources() called");
-
     const K8sApi = (Renderer as any).K8sApi;
 
     if (!K8sApi) {
@@ -31,210 +112,64 @@ export class K8sResourceService {
       return [];
     }
 
-    console.log("[K-MENU-SERVICE] K8sApi available, checking for namespacesStore...");
+    const storeKeys = Object.keys(K8sApi).filter((key) => key.endsWith("Store") && !excludedStores.has(key));
+    const startedAt = Date.now();
 
-    // Debug: List all available store names
-    const allKeys = Object.keys(K8sApi);
-    const storeKeys = allKeys.filter((key) => key.toLowerCase().includes("namespace"));
-    console.log("[K-MENU-SERVICE] All namespace-related keys in K8sApi:", storeKeys);
+    const lists = await Promise.allSettled(
+      storeKeys.map(async (storeKey) => {
+        let store: any;
 
-    // Save current namespace selection
-    let namespaceStore: any = null;
-    let savedNamespaces: string[] | null = null;
-    let wasAllSelected = false;
+        try {
+          store = K8sApi[storeKey];
+        } catch {
+          // Not available in this frame.
+          return [];
+        }
 
-    try {
-      // Try different possible names
-      namespaceStore = K8sApi.namespacesStore || K8sApi.namespaceStore;
-      console.log("[K-MENU-SERVICE] namespaceStore:", namespaceStore ? "found" : "not found");
+        if (!store?.api || typeof store.api.list !== "function") {
+          return [];
+        }
 
-      if (namespaceStore) {
-        // Debug: Check what properties and methods are available
-        console.log(
-          "[K-MENU-SERVICE] namespaceStore methods:",
-          Object.getOwnPropertyNames(Object.getPrototypeOf(namespaceStore)).filter(
-            (name) => typeof namespaceStore[name] === "function",
-          ),
-        );
-        console.log("[K-MENU-SERVICE] namespaceStore properties:", Object.keys(namespaceStore));
+        try {
+          const items = await withTimeout<any[]>(store.api.list(), storeTimeoutMs, storeKey);
 
-        // Get current selection
-        console.log("[K-MENU-SERVICE] namespacesStore.selectedNamespaces:", namespaceStore.selectedNamespaces);
-        console.log(
-          "[K-MENU-SERVICE] namespacesStore.areAllSelectedImplicitly:",
-          namespaceStore.areAllSelectedImplicitly,
-        );
-
-        savedNamespaces = namespaceStore.selectedNamespaces ? [...namespaceStore.selectedNamespaces] : null;
-        wasAllSelected = namespaceStore.areAllSelectedImplicitly || false;
-
-        console.log("[K-MENU-SERVICE] Saved namespace filter:", savedNamespaces, "(all selected:", wasAllSelected, ")");
-
-        // Try different methods to clear namespace filter
-        runInAction(() => {
-          if (typeof namespaceStore.selectAllNamespaces === "function") {
-            namespaceStore.selectAllNamespaces();
-            console.log("[K-MENU-SERVICE] Called selectAllNamespaces()");
-          } else if (typeof namespaceStore.selectAll === "function") {
-            namespaceStore.selectAll();
-            console.log("[K-MENU-SERVICE] Called selectAll()");
-          } else if (typeof namespaceStore.toggleAll === "function") {
-            namespaceStore.toggleAll(true);
-            console.log("[K-MENU-SERVICE] Called toggleAll(true)");
-          } else if (namespaceStore.selectedNamespaces && Array.isArray(namespaceStore.selectedNamespaces)) {
-            // Direct manipulation - clear the array
-            namespaceStore.selectedNamespaces.length = 0;
-            console.log("[K-MENU-SERVICE] Cleared selectedNamespaces array directly");
+          return (Array.isArray(items) ? items : []).map((item) => toResource(item, store));
+        } catch (error) {
+          // Fall back to what the store already has loaded, if anything.
+          if (Array.isArray(store.items) && store.items.length > 0) {
+            return store.items.map((item: any) => toResource(item, store));
           }
-        });
 
-        // Check the state immediately after clearing
-        console.log("[K-MENU-SERVICE] After clear - selectedNamespaces:", namespaceStore.selectedNamespaces);
-        console.log(
-          "[K-MENU-SERVICE] After clear - areAllSelectedImplicitly:",
-          namespaceStore.areAllSelectedImplicitly,
-        );
-        console.log("[K-MENU-SERVICE] After clear - length:", namespaceStore.selectedNamespaces?.length);
+          throw error;
+        }
+      }),
+    );
 
-        // Just use a small delay instead of when() - the namespace change might trigger store loads
-        // which could interfere with our resource fetching
-        await new Promise((resolve) => setTimeout(resolve, 150));
-        console.log("[K-MENU-SERVICE] Waited for namespace filter to propagate");
+    const resources: K8sResource[] = [];
+    let failed = 0;
+
+    lists.forEach((result, index) => {
+      if (result.status === "fulfilled") {
+        for (const resource of result.value) {
+          if (resource) {
+            resources.push(resource);
+          }
+        }
       } else {
-        console.log("[K-MENU-SERVICE] No namespacesStore available - skipping namespace filter management");
+        failed++;
+        console.warn(`[K-MENU-SERVICE] Could not list ${storeKeys[index]}:`, result.reason);
       }
-    } catch (err) {
-      console.warn("[K-MENU-SERVICE] Could not access namespace store:", err);
+    });
+
+    console.log(
+      `[K-MENU] Fetched ${resources.length} resources from ${storeKeys.length - failed} stores in ${Date.now() - startedAt} ms (${failed} failed)`,
+    );
+
+    if (resources.length === 0 && failed > 0) {
+      throw new Error(`Could not list any resources (${failed} of ${storeKeys.length} stores failed)`);
     }
 
-    const allResources: K8sResource[] = [];
-
-    try {
-      // Get all property names that end with 'Store'
-      const allKeys = Object.keys(K8sApi);
-      const storeKeys = allKeys.filter((key) => key.endsWith("Store"));
-
-      console.log(`[K-MENU] Found ${storeKeys.length} potential stores to check`);
-
-      let processedStores = 0;
-      let skippedStores = 0;
-
-      // Try to access each store individually with proper error handling
-      for (const storeKey of storeKeys) {
-        try {
-          // Try to get the store - this might throw if not available in this environment
-          let store: any;
-          try {
-            store = K8sApi[storeKey];
-          } catch (accessErr) {
-            // Store not available in current environment (assertion error)
-            skippedStores++;
-            continue;
-          }
-
-          if (!store || !store.api) {
-            skippedStores++;
-            continue;
-          }
-
-          // Try to get items - call API list() to get fresh data respecting current namespace filter
-          let items: any[] = [];
-          if (store.api && typeof store.api.list === "function") {
-            try {
-              // Call list() which should respect the current namespace filter
-              items = await store.api.list();
-              console.log(`[K-MENU-SERVICE] Listed ${items?.length || 0} items from ${storeKey} via API`);
-            } catch (listErr) {
-              console.warn(`[K-MENU-SERVICE] Error listing from ${storeKey}:`, listErr);
-              // Fallback to cached items if API call fails
-              if (store.items && Array.isArray(store.items)) {
-                items = store.items;
-                console.log(`[K-MENU-SERVICE] Using cached items from ${storeKey}: ${items.length}`);
-              } else {
-                skippedStores++;
-                continue;
-              }
-            }
-          } else if (store.items && Array.isArray(store.items)) {
-            // No API available, use cached items
-            items = store.items;
-          } else {
-            skippedStores++;
-            continue;
-          }
-
-          if (Array.isArray(items) && items.length > 0) {
-            items.forEach((item: any) => {
-              if (item && item.metadata) {
-                allResources.push({
-                  kind: item.kind || store.api?.kind || "Unknown",
-                  name: item.getName ? item.getName() : item.metadata.name,
-                  namespace: item.getNs ? item.getNs() : item.metadata.namespace,
-                  uid: item.getId ? item.getId() : item.metadata.uid,
-                  apiVersion: item.apiVersion || store.api?.apiBase || "",
-                });
-              }
-            });
-            processedStores++;
-            console.log(`[K-MENU] ✓ Loaded ${items.length} items from ${storeKey}`);
-          } else {
-            skippedStores++;
-          }
-        } catch (err) {
-          // Silently skip stores that error
-          skippedStores++;
-        }
-      }
-
-      console.log(
-        `[K-MENU] Fetched ${allResources.length} resources from ${processedStores} stores (${skippedStores} skipped)`,
-      );
-    } finally {
-      // Restore original namespace selection
-      if (namespaceStore) {
-        try {
-          runInAction(() => {
-            if (wasAllSelected) {
-              // Restore "all namespaces"
-              if (typeof namespaceStore.selectAllNamespaces === "function") {
-                namespaceStore.selectAllNamespaces();
-              } else if (typeof namespaceStore.selectAll === "function") {
-                namespaceStore.selectAll();
-              } else if (namespaceStore.selectedNamespaces) {
-                namespaceStore.selectedNamespaces.length = 0;
-              }
-              console.log('[K-MENU-SERVICE] Restored "all namespaces" filter');
-            } else if (savedNamespaces && savedNamespaces.length > 0) {
-              // Restore specific namespaces
-              if (typeof namespaceStore.selectNamespaces === "function") {
-                namespaceStore.selectNamespaces(savedNamespaces);
-              } else if (typeof namespaceStore.select === "function") {
-                namespaceStore.select(savedNamespaces);
-              } else if (namespaceStore.selectedNamespaces && Array.isArray(namespaceStore.selectedNamespaces)) {
-                // Direct manipulation
-                namespaceStore.selectedNamespaces.length = 0;
-                namespaceStore.selectedNamespaces.push(...savedNamespaces);
-              }
-              console.log("[K-MENU-SERVICE] Restored namespace filter to:", savedNamespaces);
-            } else {
-              // If nothing was selected before, clear selection
-              if (typeof namespaceStore.clearSelected === "function") {
-                namespaceStore.clearSelected();
-              } else if (typeof namespaceStore.clear === "function") {
-                namespaceStore.clear();
-              } else if (namespaceStore.selectedNamespaces) {
-                namespaceStore.selectedNamespaces.length = 0;
-              }
-              console.log("[K-MENU-SERVICE] Restored empty namespace filter");
-            }
-          });
-        } catch (err) {
-          console.warn("[K-MENU-SERVICE] Could not restore namespace filter:", err);
-        }
-      }
-    }
-
-    return allResources;
+    return resources;
   }
 
   /**
@@ -248,9 +183,7 @@ export class K8sResourceService {
       throw new Error("K8sApi not available");
     }
 
-    // Find the appropriate store for this resource type
-    const storeKey = `${resource.kind.toLowerCase()}Store`;
-    const store = K8sApi[storeKey];
+    const store = findStoreForKind(K8sApi, resource.kind, resource.apiVersion);
 
     if (!store || !store.api) {
       console.error(`[K-MENU] Store not found for kind: ${resource.kind}`);
