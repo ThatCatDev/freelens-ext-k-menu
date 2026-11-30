@@ -6,6 +6,7 @@ export interface KubeResource {
   namespace?: string;
   uid: string;
   apiVersion: string;
+  selfLink?: string;
 }
 
 /**
@@ -79,7 +80,9 @@ export class NavigationService {
       }
 
       // Construct the selfLink for the resource
-      const selfLink = this.constructSelfLink(resource);
+      // The host's selfLink knows the real plural of every kind, custom
+      // resources included; the constructed one is only a fallback.
+      const selfLink = resource.selfLink || this.constructSelfLink(resource);
       console.log("[K-MENU] Constructed selfLink:", selfLink);
 
       // showDetails expects a selfLink string

@@ -6,6 +6,7 @@ import { Renderer } from "@freelensapp/extensions";
 import { KMenuPreferencesStore } from "../../common/store";
 import { NavigationService } from "../services/navigation-service";
 import { matchesShortcut } from "../shortcut";
+import { rankSuggestions } from "../suggestions";
 
 import type { K8sResource } from "../services/k8s-resource-service";
 
@@ -15,6 +16,7 @@ interface KubeResource {
   namespace?: string;
   uid: string;
   apiVersion: string;
+  selfLink?: string;
 }
 
 interface SearchResult {
@@ -74,6 +76,10 @@ export class KMenuPalette {
   private readonly DEBOUNCE_DELAY = 150; // ms
 
   private activeIframeSource: Window | null = null;
+
+  // What the resource list is showing, so that an empty list says why.
+  private loadState: "idle" | "loading" | "error" = "idle";
+  private loadError: string | null = null;
 
   // Aborted by destroy(), which removes the window and document listeners: in
   // Freelens v2 the extension is unloaded and loaded again without a restart
@@ -158,16 +164,32 @@ export class KMenuPalette {
       }
     }
 
+    const clusterId = this.currentClusterId;
+
+    if (showLoading || this.allResources.length === 0) {
+      this.loadState = "loading";
+      this.loadError = null;
+    }
+
     try {
       // If we have an active iframe source, request resources from it
       if (this.activeIframeSource) {
         const resources = await this.requestResourcesFromIframe(this.activeIframeSource);
+
+        // The user may have switched cluster while this was loading.
+        if (clusterId !== this.currentClusterId) {
+          return;
+        }
+
         this.allResources = resources;
       } else {
         // No active iframe - we're in global mode, no resources available
         console.log("[K-MENU] No active cluster iframe - global mode");
         this.allResources = [];
       }
+
+      this.loadState = "idle";
+      this.loadError = null;
 
       // Cache the resources for this cluster
       if (this.currentClusterId) {
@@ -179,7 +201,16 @@ export class KMenuPalette {
       this.handleInput();
     } catch (error) {
       console.error("[K-MENU] Error loading resources:", error);
-      this.allResources = [];
+
+      // A failed background refresh keeps the resources already shown; only
+      // a first load that fails leaves the list empty, and then says why.
+      if (this.allResources.length === 0) {
+        this.loadState = "error";
+        this.loadError = error instanceof Error ? error.message : String(error);
+      } else {
+        this.loadState = "idle";
+      }
+
       this.handleInput();
     } finally {
       // Hide loading indicator
@@ -197,8 +228,8 @@ export class KMenuPalette {
       const requestId = Math.random().toString(36).substring(7);
       const timeout = setTimeout(() => {
         cleanup();
-        reject(new Error("Resource request timeout"));
-      }, 10000); // 10 second timeout
+        reject(new Error("The cluster did not answer in time"));
+      }, 30000); // every store has its own, shorter limit in the cluster frame
 
       const messageHandler = (event: MessageEvent) => {
         if (event.data?.type === "k-menu-resources-response" && event.data?.requestId === requestId) {
@@ -256,6 +287,14 @@ export class KMenuPalette {
 
         // Add commands for each cluster
         if (Array.isArray(clusters) && clusters.length > 0) {
+          // Several kubeconfig files can hold a context of the same name (a
+          // backup of ~/.kube/config, say); name the file then.
+          const nameCounts = new Map<string, number>();
+          for (const cluster of clusters as any[]) {
+            const name = cluster?.metadata?.name;
+            if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+          }
+
           clusters.forEach((cluster: any) => {
             console.log("[K-MENU] Processing cluster:", cluster);
             if (cluster && cluster.metadata && cluster.metadata.name) {
@@ -270,13 +309,16 @@ export class KMenuPalette {
               discoveredCommands.push({
                 id: `cluster-${clusterId}`,
                 label: `cluster ${clusterName}`,
-                description: `Switch to cluster: ${clusterName}`,
+                description:
+                  (nameCounts.get(clusterName) ?? 0) > 1 && cluster.metadata.labels?.file
+                    ? `Switch to cluster: ${clusterName} (${cluster.metadata.labels.file})`
+                    : `Switch to cluster: ${clusterName}`,
                 requiresResource: false,
                 execute: async () => {
                   console.log(`[K-MENU] Switching to cluster: ${clusterName} (${clusterId})`);
 
                   // Get the current cluster ID to check if we're switching
-                  const currentClusterId = this.getClusterIdFromHostname();
+                  const currentClusterId = this.currentClusterId;
                   const isCurrentCluster = currentClusterId === clusterId;
 
                   console.log(`[K-MENU] Current cluster: ${currentClusterId}, Target cluster: ${clusterId}`);
@@ -429,6 +471,29 @@ export class KMenuPalette {
     ];
   }
 
+  /**
+   * The shortcut was pressed in the root window, not in a cluster frame: the
+   * context is the cluster the root window shows, if any. Without this the
+   * palette kept the cluster it was last opened in, also on the Catalog or the
+   * Welcome page, and its actions went to a frame that is not on screen.
+   */
+  private useContextOfRootWindow() {
+    const match = window.location.pathname.match(/^\/cluster\/([a-f0-9]+)/);
+    const clusterId = match?.[1] ?? null;
+    const frame = clusterId
+      ? Array.from(document.querySelectorAll("iframe")).find((iframe) => {
+          try {
+            return new URL(iframe.src, window.location.href).hostname.startsWith(`${clusterId}.`);
+          } catch {
+            return false;
+          }
+        })
+      : undefined;
+
+    this.currentClusterId = frame?.contentWindow ? clusterId : null;
+    this.activeIframeSource = frame?.contentWindow ?? null;
+  }
+
   private setupKeyboardListener() {
     console.log("[K-MENU] Setting up keyboard listener in main window");
     document.addEventListener(
@@ -447,6 +512,9 @@ export class KMenuPalette {
           console.log("[K-MENU] Keyboard shortcut matched in main window:", shortcut);
           event.preventDefault();
           event.stopPropagation();
+          if (!this.isOpen) {
+            this.useContextOfRootWindow();
+          }
           this.toggle();
         }
       },
@@ -714,21 +782,12 @@ export class KMenuPalette {
       console.log("[K-MENU] Global mode - no resources to load");
       // In global mode, just show the command list
       this.allResources = [];
+      this.loadState = "idle";
+      this.loadError = null;
     }
 
     this.renderResults();
     console.log("[K-MENU] ========== PALETTE OPENED ==========");
-  }
-
-  private getClusterIdFromHostname(): string | null {
-    const hostname = window.location.hostname;
-    console.log("[K-MENU] Extracting cluster ID from hostname:", hostname);
-
-    const match = hostname.match(/^([a-f0-9]+)\.renderer\.freelens\.app$/);
-    const clusterId = match ? match[1] : null;
-
-    console.log("[K-MENU] Extracted cluster ID:", clusterId);
-    return clusterId;
   }
 
   public close() {
@@ -802,6 +861,8 @@ export class KMenuPalette {
       } else {
         // No cache, show loading and fetch
         console.log("[K-MENU] ✗ No cache - fetching resources");
+        // Nothing of another cluster may stay in the list while this one loads.
+        this.allResources = [];
         await this.loadResourcesViaIPC(true);
       }
       return;
@@ -1082,10 +1143,7 @@ export class KMenuPalette {
                   break;
               }
 
-              const suggestions = allValues
-                .filter((v) => v.toLowerCase().includes(filterValue.toLowerCase()))
-                .sort()
-                .slice(0, 10);
+              const suggestions = rankSuggestions(allValues, filterValue, 10);
 
               this.autocompleteSuggestions = suggestions;
               if (this.autocompleteSelectedIndex === -1 && suggestions.length > 0) {
@@ -1177,22 +1235,25 @@ export class KMenuPalette {
 
         switch (filterType) {
           case "kind":
-            suggestions = Array.from(new Set(this.allResources.map((r) => r.kind)))
-              .filter((k) => k.toLowerCase().includes(filterValue.toLowerCase()))
-              .sort()
-              .slice(0, 8);
+            suggestions = rankSuggestions(
+              this.allResources.map((r) => r.kind),
+              filterValue,
+              8,
+            );
             break;
           case "namespace":
-            suggestions = Array.from(new Set(this.allResources.filter((r) => r.namespace).map((r) => r.namespace!)))
-              .filter((ns) => ns.toLowerCase().includes(filterValue.toLowerCase()))
-              .sort()
-              .slice(0, 8);
+            suggestions = rankSuggestions(
+              this.allResources.filter((r) => r.namespace).map((r) => r.namespace!),
+              filterValue,
+              8,
+            );
             break;
           case "node":
-            suggestions = Array.from(new Set(this.allResources.filter((r) => r.kind === "Node").map((r) => r.name)))
-              .filter((n) => n.toLowerCase().includes(filterValue.toLowerCase()))
-              .sort()
-              .slice(0, 8);
+            suggestions = rankSuggestions(
+              this.allResources.filter((r) => r.kind === "Node").map((r) => r.name),
+              filterValue,
+              8,
+            );
             break;
         }
 
@@ -1473,6 +1534,26 @@ export class KMenuPalette {
     return `${resource.kind}/${resource.name}`;
   }
 
+  private emptyListMessage(): string {
+    if (this.allResources.length > 0) {
+      return "No resources found";
+    }
+
+    if (this.loadState === "loading") {
+      return "Loading resources...";
+    }
+
+    if (this.loadState === "error") {
+      return `Could not load the cluster's resources: ${this.loadError}. Close and reopen K-Menu to try again.`;
+    }
+
+    if (!this.activeIframeSource && !this.currentClusterId) {
+      return "Open a cluster to search its resources, or type / for commands";
+    }
+
+    return "This cluster has no resources to show";
+  }
+
   private renderResults() {
     if (!this.resultsList) return;
 
@@ -1481,7 +1562,7 @@ export class KMenuPalette {
     if (this.results.length === 0) {
       const empty = document.createElement("div");
       empty.className = "k-menu-empty";
-      empty.textContent = this.allResources.length === 0 ? "Loading resources..." : "No resources found";
+      empty.textContent = this.emptyListMessage();
       this.resultsList.appendChild(empty);
       return;
     }

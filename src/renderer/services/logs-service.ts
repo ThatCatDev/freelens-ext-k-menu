@@ -36,10 +36,10 @@ export class LogsService {
       console.log("[K-MENU-LOGS] Listing pods in namespace:", resource.namespace);
 
       // List pods in the namespace and find ours
-      const pods = await podStore.api.list(resource.namespace);
+      const pods = (await podStore.api.list({ namespace: resource.namespace })) ?? [];
       console.log("[K-MENU-LOGS] Found", pods.length, "pods in namespace");
 
-      const pod = pods.find((p: any) => p.getName() === resource.name);
+      const pod = pods.find((p: any) => p.getName() === resource.name && p.getNs() === resource.namespace);
 
       if (!pod) {
         console.error(
