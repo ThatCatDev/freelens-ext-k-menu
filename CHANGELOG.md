@@ -1,3 +1,10 @@
+## [2.0.1](https://github.com/ThatCatDev/freelens-ext-k-menu/compare/v2.0.0...v2.0.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* palette stuck on "Loading resources...", wrong context and broken actions ([#2](https://github.com/ThatCatDev/freelens-ext-k-menu/issues/2)) ([b11c3eb](https://github.com/ThatCatDev/freelens-ext-k-menu/commit/b11c3eb96e1d31005097fd45f3ad7ea6fb826316))
+
 # [2.0.0](https://github.com/ThatCatDev/freelens-ext-k-menu/compare/v1.0.3...v2.0.0) (2026-11-30)
 
 
