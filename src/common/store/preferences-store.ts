@@ -1,5 +1,5 @@
 import { Common } from "@freelensapp/extensions";
-import { makeObservable, observable } from "mobx";
+import { observable } from "mobx";
 
 export interface KMenuPreferencesModel {
   enabled: boolean;
@@ -18,8 +18,6 @@ export class KMenuPreferencesStore extends Common.Store.ExtensionStore<KMenuPref
         keyboardShortcut: "Cmd+K",
       },
     });
-    console.log("[K-MENU-PREFERENCES-STORE] constructor");
-    makeObservable(this);
   }
 
   fromStore({ enabled, keyboardShortcut }: KMenuPreferencesModel): void {

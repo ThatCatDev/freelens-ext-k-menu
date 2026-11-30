@@ -56,6 +56,7 @@ When you open the command palette in a cluster:
 ### Search Algorithm
 
 The fuzzy matching algorithm searches for your query in:
+
 - Resource name
 - Resource namespace
 - Resource kind
@@ -65,6 +66,7 @@ It performs case-insensitive substring matching and ranks results by relevance.
 ### Navigation
 
 When you click a result, the extension:
+
 1. Constructs the correct Freelens URL for that resource
 2. Updates `window.location.pathname` to navigate
 3. Closes the command palette
@@ -77,8 +79,8 @@ Edit the `resourceTypes` array in `src/renderer/components/k-menu-palette.ts`:
 
 ```typescript
 const resourceTypes = [
-  { kind: 'Pod', apiVersion: 'v1', plural: 'pods', namespaced: true },
-  { kind: 'CustomResource', apiVersion: 'example.com/v1', plural: 'customresources', namespaced: true },
+  { kind: "Pod", apiVersion: "v1", plural: "pods", namespaced: true },
+  { kind: "CustomResource", apiVersion: "example.com/v1", plural: "customresources", namespaced: true },
   // Add your custom resource types here
 ];
 ```
@@ -104,6 +106,7 @@ private searchResources(query: string): KubeResource[] {
 ### Vanilla JavaScript Implementation
 
 The K-Menu palette is built with vanilla JavaScript and DOM manipulation to avoid dependencies on Freelens's global React instance. This ensures:
+
 - No conflicts with Freelens's internal React version
 - Predictable behavior across Freelens versions
 - Minimal bundle size impact
@@ -111,6 +114,7 @@ The K-Menu palette is built with vanilla JavaScript and DOM manipulation to avoi
 ### State Management
 
 The `KMenuPalette` class manages all state internally:
+
 - `isOpen`: Boolean flag for modal visibility
 - `resourceCache`: Map of cluster ID → resources array
 - `currentClusterId`: Active cluster identifier
@@ -128,7 +132,8 @@ The `KMenuPalette` class manages all state internally:
 2. **Cleanup** (`src/renderer/index.tsx`):
    - Extension deactivates via `onDeactivate()` hook
    - Calls `kMenuPalette.destroy()`
-   - Removes all event listeners
+   - Removes all window and document listeners (through an `AbortController`):
+     Freelens 2 unloads and reloads extensions without a restart
    - Cleans up DOM elements
 
 ## Future Enhancements
@@ -151,13 +156,7 @@ Potential features to add:
 
 To modify the command palette:
 
-1. Edit the components in `src/renderer/components/`
-2. Build: `pnpm build`
-3. Install: `pnpm install:freelens`
-4. Restart Freelens to see changes
-
-For development with live reload:
-```bash
-pnpm dev
-# Make changes, restart Freelens to see updates
-```
+1. In Freelens, install this checkout's directory from the Extensions page
+2. Run `pnpm dev`
+3. Edit the components in `src/renderer/components/`; every rebuild reloads the
+   extension in Freelens
