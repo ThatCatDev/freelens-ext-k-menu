@@ -1,84 +1,284 @@
 /**
- * K-Menu Command Palette - Vanilla JS implementation for Freelens
+ * The K-Menu command palette: plain DOM, mounted on `document.body` of the root
+ * window. A cluster's resources only exist in its frame, so the palette asks
+ * that frame for them (and to open, delete or show logs) by `postMessage`; see
+ * `frame-request.ts`.
+ *
+ * Whatever the palette shows is a list of rows computed from its state (the
+ * typed text, the filters, the resources, the open action menu), with one
+ * selection that follows the row's key. Every view goes through the same
+ * keyboard handling and the same renderer.
  */
 
 import { Renderer } from "@freelensapp/extensions";
 import { KMenuPreferencesStore } from "../../common/store";
+import { frameRequestTypes, requestFromFrame } from "../frame-request";
+import { RecentResources } from "../recent";
+import {
+  type Filter,
+  type FilterType,
+  filterValues,
+  matchesFilters,
+  matchRanges,
+  parseFilterInput,
+  parseKindPrefix,
+  rankValues,
+  searchResources,
+  searchTerms,
+} from "../search";
 import { NavigationService } from "../services/navigation-service";
-import { matchesShortcut } from "../shortcut";
-import { rankSuggestions } from "../suggestions";
+import { displayShortcut, matchesShortcut } from "../shortcut";
 
 import type { K8sResource } from "../services/k8s-resource-service";
 
-interface KubeResource {
-  kind: string;
+/** At most this many rows are drawn; the status line says how many matched. */
+const maxRows = 50;
+
+interface Row {
+  key: string;
+  /** A heading drawn above the row when it differs from the previous row's. */
+  section?: string;
+  title: string;
+  /** Character ranges of the title to highlight. */
+  ranges?: Array<[number, number]>;
+  badge?: string;
+  meta?: string;
+  /** Shown at the right: a count, "current", ... */
+  aside?: string;
+  danger?: boolean;
+  /** What Enter does, for the footer. */
+  enterLabel: string;
+  run: () => void | Promise<void>;
+  /** What Tab does on this row, if anything. */
+  tab?: { label: string; run: () => void };
+  /** The resource the row stands for: Tab, → and Cmd/Ctrl+Enter open its actions. */
+  resource?: K8sResource;
+}
+
+interface View {
+  rows: Row[];
+  /** Shown in place of the list when it is empty. */
+  empty?: string;
+  loading?: boolean;
+  status?: string;
+  /** A line above the list naming what the rows act on. */
+  context?: string;
+  placeholder: string;
+}
+
+type Mode =
+  | { name: "search" }
+  | { name: "actions"; resource: K8sResource; previousInput: string }
+  | { name: "confirm-delete"; resource: K8sResource; previousInput: string };
+
+interface CommandDefinition {
   name: string;
-  namespace?: string;
-  uid: string;
-  apiVersion: string;
-  selfLink?: string;
-}
-
-interface SearchResult {
-  resource: KubeResource;
-  displayText: string;
-  matchScore: number;
-}
-
-interface Filter {
-  type: "kind" | "namespace" | "node";
-  value: string;
-}
-
-interface Command {
-  id: string;
-  label: string;
   description: string;
-  requiresResource?: boolean;
-  resourceTypes?: string[];
-  execute: (resource?: KubeResource) => void;
+  /** What follows the command name: a cluster, or a resource of `kinds`. */
+  argument?: "cluster" | "resource";
+  kinds?: string[];
+  needsCluster: boolean;
+}
+
+const commands: CommandDefinition[] = [
+  { name: "cluster", description: "Switch to another cluster", argument: "cluster", needsCluster: false },
+  { name: "logs", description: "Show the logs of a pod", argument: "resource", kinds: ["Pod"], needsCluster: true },
+  { name: "delete", description: "Delete a resource (asks first)", argument: "resource", needsCluster: true },
+  { name: "refresh", description: "Reload the resources from the cluster", needsCluster: true },
+];
+
+interface ClusterEntry {
+  id: string;
+  name: string;
+  meta?: string;
+}
+
+// Colours come from the Freelens theme, so the palette follows the light and
+// dark themes; the fallbacks are the dark theme's.
+const styles = `
+  #k-menu-palette-container {
+    --km-bg: var(--dialogBackground, var(--mainBackground, #1e1e1e));
+    --km-border: var(--borderColor, #333);
+    --km-faint: var(--borderFaintColor, #2a2a2a);
+    --km-text: var(--textColorAccent, #fff);
+    --km-text-2: var(--textColorSecondary, #a0a0a0);
+    --km-text-3: var(--textColorDimmed, #777);
+    --km-selected: color-mix(in srgb, var(--primary, #007acc) 18%, transparent);
+    --km-accent: var(--primary, #007acc);
+    --km-badge: color-mix(in srgb, var(--textColorSecondary, #a0a0a0) 16%, transparent);
+    --km-error: var(--colorError, #ce3933);
+  }
+  #k-menu-palette-container .km-backdrop {
+    position: fixed; inset: 0; z-index: 9999;
+    background: rgba(0, 0, 0, 0.45);
+    display: flex; align-items: flex-start; justify-content: center;
+    padding-top: 15vh;
+    animation: km-fade 0.12s ease-out;
+  }
+  #k-menu-palette-container .km-modal {
+    background: var(--km-bg); color: var(--km-text);
+    border: 1px solid var(--km-border); border-radius: 8px;
+    width: 640px; max-width: 90vw; max-height: 70vh;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+    display: flex; flex-direction: column; overflow: hidden;
+    animation: km-slide 0.15s ease-out;
+  }
+  #k-menu-palette-container .km-head { padding: 12px 16px 10px; border-bottom: 1px solid var(--km-border); }
+  #k-menu-palette-container .km-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  #k-menu-palette-container .km-chips:not(:empty) { margin-bottom: 8px; }
+  #k-menu-palette-container .km-chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: var(--km-badge); color: var(--km-text);
+    border-radius: 4px; padding: 2px 4px 2px 8px; font-size: 12px;
+  }
+  #k-menu-palette-container .km-chip b { font-weight: 400; color: var(--km-text-2); }
+  #k-menu-palette-container .km-chip button {
+    background: none; border: none; color: var(--km-text-2); cursor: pointer;
+    font-size: 15px; line-height: 1; padding: 0 2px; border-radius: 3px;
+  }
+  #k-menu-palette-container .km-chip button:hover { color: var(--km-text); }
+  #k-menu-palette-container .km-input {
+    width: 100%; box-sizing: border-box; background: transparent; border: none; outline: none;
+    color: var(--km-text); font: inherit; font-size: 16px; padding: 4px 0;
+  }
+  #k-menu-palette-container .km-input::placeholder { color: var(--km-text-3); }
+  #k-menu-palette-container .km-context {
+    padding: 8px 16px; font-size: 12px; color: var(--km-text-2);
+    border-bottom: 1px solid var(--km-faint);
+  }
+  #k-menu-palette-container .km-context.km-danger { color: var(--km-error); }
+  #k-menu-palette-container .km-list { overflow-y: auto; padding: 4px 0; flex: 1 1 auto; min-height: 0; }
+  #k-menu-palette-container .km-section {
+    padding: 8px 16px 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--km-text-3);
+  }
+  #k-menu-palette-container .km-row {
+    display: flex; align-items: center; gap: 12px;
+    padding: 8px 16px; cursor: pointer; border-left: 3px solid transparent;
+  }
+  #k-menu-palette-container .km-row.km-selected { background: var(--km-selected); border-left-color: var(--km-accent); }
+  #k-menu-palette-container .km-row-main { flex: 1 1 auto; min-width: 0; }
+  #k-menu-palette-container .km-title {
+    font-size: 14px; color: var(--km-text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #k-menu-palette-container .km-title mark { background: none; color: var(--km-accent); font-weight: 600; }
+  #k-menu-palette-container .km-row.km-danger .km-title { color: var(--km-error); }
+  #k-menu-palette-container .km-meta {
+    font-size: 12px; color: var(--km-text-2); margin-top: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #k-menu-palette-container .km-badge {
+    display: inline-block; padding: 1px 6px; margin-right: 8px; border-radius: 3px;
+    background: var(--km-badge); color: var(--km-text-2); font-size: 11px;
+  }
+  #k-menu-palette-container .km-aside { font-size: 12px; color: var(--km-text-3); flex: none; }
+  #k-menu-palette-container .km-empty { padding: 28px 16px; text-align: center; color: var(--km-text-2); font-size: 14px; }
+  #k-menu-palette-container .km-spinner {
+    width: 20px; height: 20px; margin: 0 auto 10px; border-radius: 50%; box-sizing: border-box;
+    border: 3px solid var(--km-faint); border-top-color: var(--km-text-2);
+    animation: km-spin 0.8s linear infinite;
+  }
+  #k-menu-palette-container .km-status {
+    padding: 6px 16px; font-size: 12px; color: var(--km-text-3); border-top: 1px solid var(--km-faint);
+  }
+  #k-menu-palette-container .km-status:empty { display: none; }
+  #k-menu-palette-container .km-status.km-error { color: var(--km-error); }
+  #k-menu-palette-container .km-footer {
+    display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 8px 16px;
+    font-size: 12px; color: var(--km-text-2); border-top: 1px solid var(--km-border);
+  }
+  #k-menu-palette-container .km-footer kbd {
+    font: inherit; font-size: 11px; color: var(--km-text);
+    background: var(--km-badge); border-radius: 3px; padding: 0 5px; margin-right: 4px;
+  }
+  @keyframes km-fade { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes km-slide { from { transform: translateY(-12px); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes km-spin { to { transform: rotate(360deg); } }
+`;
+
+function count(value: number, singular: string, plural = `${singular}s`): string {
+  return `${value.toLocaleString("en-US")} ${value === 1 ? singular : plural}`;
+}
+
+function describeResource(resource: K8sResource): string {
+  return resource.namespace
+    ? `${resource.kind} ${resource.namespace}/${resource.name}`
+    : `${resource.kind} ${resource.name}`;
+}
+
+function resourceKey(resource: K8sResource): string {
+  return `resource:${resource.uid || describeResource(resource)}`;
+}
+
+function notify(kind: "ok" | "shortInfo", message: string) {
+  try {
+    Renderer.Component.Notifications[kind](message);
+  } catch (error) {
+    console.warn("[K-MENU] Could not show a notification:", error);
+  }
+}
+
+async function copyText(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const area = document.createElement("textarea");
+
+    area.value = text;
+    area.style.cssText = "position: fixed; opacity: 0;";
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+  }
+}
+
+/** Appends `text` to `element` with the `ranges` wrapped in <mark>, as text nodes only. */
+function appendHighlighted(element: HTMLElement, text: string, ranges: Array<[number, number]>) {
+  let position = 0;
+
+  for (const [start, end] of ranges) {
+    if (start > position) element.appendChild(document.createTextNode(text.slice(position, start)));
+
+    const mark = document.createElement("mark");
+
+    mark.textContent = text.slice(start, end);
+    element.appendChild(mark);
+    position = end;
+  }
+
+  if (position < text.length) element.appendChild(document.createTextNode(text.slice(position)));
 }
 
 export class KMenuPalette {
-  private container: HTMLDivElement | null = null;
-  private backdrop: HTMLDivElement | null = null;
-  private modal: HTMLDivElement | null = null;
-  private input: HTMLInputElement | null = null;
-  private resultsList: HTMLDivElement | null = null;
-  private loadingIndicator: HTMLDivElement | null = null;
-  private filterTagsContainer: HTMLDivElement | null = null;
+  private readonly container: HTMLDivElement;
+  private readonly chips: HTMLDivElement;
+  private readonly input: HTMLInputElement;
+  private readonly contextBar: HTMLDivElement;
+  private readonly list: HTMLDivElement;
+  private readonly statusBar: HTMLDivElement;
+  private readonly footer: HTMLDivElement;
+  private readonly style: HTMLStyleElement;
+
   private isOpen = false;
-  private selectedIndex = 0;
-  private results: SearchResult[] = [];
-  private allResources: KubeResource[] = [];
+  private mode: Mode = { name: "search" };
+  private filters: Filter[] = [];
+  private rows: Row[] = [];
+  private selectedKey: string | null = null;
+  /** Set while an action waits for the cluster frame; Enter does nothing meanwhile. */
+  private busy: string | null = null;
+  private actionError: string | null = null;
 
-  // Active filters
-  private activeFilters: Filter[] = [];
+  private allResources: K8sResource[] = [];
+  private readonly resourceCache = new Map<string, K8sResource[]>();
+  private readonly recent = new RecentResources();
+  private clusters: ClusterEntry[] = [];
 
-  // Autocomplete state
-  private autocompleteSuggestions: string[] = [];
-  private autocompleteSelectedIndex: number = -1;
-  private autocompleteFilterType: "kind" | "namespace" | "node" | null = null;
-
-  // Command mode state
-  private isCommandMode = false;
-  private availableCommands: Command[] = [];
-  private selectedCommandIndex = 0;
-  private activeCommand: Command | null = null;
-  private commandSearchQuery: string = "";
-
-  // Cluster-specific resource cache
-  private resourceCache: Map<string, KubeResource[]> = new Map();
   private currentClusterId: string | null = null;
-
-  // Debounce timer for search
-  private searchDebounceTimer: number | null = null;
-  private readonly DEBOUNCE_DELAY = 150; // ms
-
   private activeIframeSource: Window | null = null;
 
-  // What the resource list is showing, so that an empty list says why.
-  private loadState: "idle" | "loading" | "error" = "idle";
+  private loadState: "idle" | "loading" | "refreshing" | "error" = "idle";
   private loadError: string | null = null;
 
   // Aborted by destroy(), which removes the window and document listeners: in
@@ -88,398 +288,102 @@ export class KMenuPalette {
   private readonly lifetime = new AbortController();
 
   constructor() {
+    this.style = document.createElement("style");
+    this.style.textContent = styles;
+    document.head.appendChild(this.style);
+
+    this.container = document.createElement("div");
+    this.container.id = "k-menu-palette-container";
+    this.container.style.display = "none";
+    this.container.innerHTML = `
+      <div class="km-backdrop">
+        <div class="km-modal" role="dialog" aria-label="K-Menu">
+          <div class="km-head">
+            <div class="km-chips"></div>
+            <input class="km-input" type="text" spellcheck="false" autocomplete="off"
+              role="combobox" aria-expanded="true" aria-controls="k-menu-list" aria-autocomplete="list" />
+          </div>
+          <div class="km-context" hidden></div>
+          <div class="km-list" id="k-menu-list" role="listbox"></div>
+          <div class="km-status" aria-live="polite"></div>
+          <div class="km-footer"></div>
+        </div>
+      </div>
+    `;
+
+    const find = <T extends Element>(selector: string) => this.container.querySelector(selector) as T;
+
+    this.chips = find(".km-chips");
+    this.input = find(".km-input");
+    this.contextBar = find(".km-context");
+    this.list = find(".km-list");
+    this.statusBar = find(".km-status");
+    this.footer = find(".km-footer");
+
+    const backdrop = find<HTMLDivElement>(".km-backdrop");
+
+    backdrop.addEventListener("mousedown", (event) => {
+      if (event.target === backdrop) this.close();
+    });
+    this.input.addEventListener("input", () => this.onInput());
+    this.input.addEventListener("keydown", (event) => this.onKeyDown(event));
+
+    document.body.appendChild(this.container);
+
     this.setupKeyboardListener();
     this.setupMessageListener();
-    this.createDOM();
-    // Don't initialize commands in constructor - Catalog API might not be ready yet
-    // Commands will be initialized when palette is first opened
   }
 
+  // ---------------------------------------------------------------------------
+  // Opening, closing and the cluster context
+
   private setupMessageListener() {
-    // Listen for messages from iframes
     window.addEventListener(
       "message",
       (event) => {
-        if (!event.data) return;
+        if (event.data?.type !== "k-menu-toggle") return;
 
-        switch (event.data.type) {
-          case "k-menu-toggle":
-            console.log("[K-MENU] Received toggle request from iframe");
-            // Remember which iframe requested the toggle (this is the active cluster context)
-            this.activeIframeSource = event.source as Window;
-            // Store the cluster ID from the message
-            if (event.data.clusterId) {
-              this.currentClusterId = event.data.clusterId;
-              console.log("[K-MENU] Cluster ID:", this.currentClusterId);
-            }
-            this.toggle();
-            break;
+        // The cluster frame the shortcut was pressed in is the context.
+        if (!this.isOpen) {
+          this.activeIframeSource = event.source as Window;
+          this.currentClusterId = event.data.clusterId ?? null;
         }
-      },
-      { signal: this.lifetime.signal },
-    );
 
-    // Track when iframes gain/lose focus to know which is active
-    window.addEventListener(
-      "blur",
-      () => {
-        // When main window loses focus, check if an iframe gained focus
-        setTimeout(() => {
-          const activeElement = document.activeElement;
-          if (activeElement && activeElement.tagName === "IFRAME") {
-            console.log("[K-MENU] Iframe gained focus");
-            this.activeIframeSource = (activeElement as HTMLIFrameElement).contentWindow;
-
-            // Try to extract cluster ID from iframe's src URL
-            const iframe = activeElement as HTMLIFrameElement;
-            if (iframe.src) {
-              try {
-                const url = new URL(iframe.src);
-                const match = url.hostname.match(/^([a-f0-9]+)\.renderer\.freelens\.app$/);
-                if (match) {
-                  this.currentClusterId = match[1];
-                  console.log("[K-MENU] Extracted cluster ID from iframe:", this.currentClusterId);
-                }
-              } catch (err) {
-                console.warn("[K-MENU] Failed to parse iframe URL:", err);
-              }
-            }
-          }
-        }, 0);
+        this.toggle();
       },
       { signal: this.lifetime.signal },
     );
   }
 
-  private async loadResourcesViaIPC(showLoading = true): Promise<void> {
-    console.log("[K-MENU] Requesting resources from cluster iframe (showLoading:", showLoading, ")");
+  private setupKeyboardListener() {
+    document.addEventListener(
+      "keydown",
+      (event: KeyboardEvent) => {
+        const preferences = KMenuPreferencesStore.getInstanceOrCreate<KMenuPreferencesStore>();
 
-    // Only show loading indicator if not a background refresh
-    if (showLoading) {
-      if (this.loadingIndicator) {
-        this.loadingIndicator.style.display = "block";
-      }
-      if (this.resultsList) {
-        this.resultsList.style.display = "none";
-      }
-    }
-
-    const clusterId = this.currentClusterId;
-
-    if (showLoading || this.allResources.length === 0) {
-      this.loadState = "loading";
-      this.loadError = null;
-    }
-
-    try {
-      // If we have an active iframe source, request resources from it
-      if (this.activeIframeSource) {
-        const resources = await this.requestResourcesFromIframe(this.activeIframeSource);
-
-        // The user may have switched cluster while this was loading.
-        if (clusterId !== this.currentClusterId) {
+        if (!preferences.enabled || !matchesShortcut(event, preferences.keyboardShortcut || "Cmd+K")) {
           return;
         }
 
-        this.allResources = resources;
-      } else {
-        // No active iframe - we're in global mode, no resources available
-        console.log("[K-MENU] No active cluster iframe - global mode");
-        this.allResources = [];
-      }
+        event.preventDefault();
+        event.stopPropagation();
 
-      this.loadState = "idle";
-      this.loadError = null;
-
-      // Cache the resources for this cluster
-      if (this.currentClusterId) {
-        const hadCache = this.resourceCache.has(this.currentClusterId);
-        this.resourceCache.set(this.currentClusterId, this.allResources);
-        console.log(`[K-MENU] ${hadCache ? "↻ Updated" : "💾 Cached"} ${this.allResources.length} resources`);
-      }
-
-      this.handleInput();
-    } catch (error) {
-      console.error("[K-MENU] Error loading resources:", error);
-
-      // A failed background refresh keeps the resources already shown; only
-      // a first load that fails leaves the list empty, and then says why.
-      if (this.allResources.length === 0) {
-        this.loadState = "error";
-        this.loadError = error instanceof Error ? error.message : String(error);
-      } else {
-        this.loadState = "idle";
-      }
-
-      this.handleInput();
-    } finally {
-      // Hide loading indicator
-      if (this.loadingIndicator) {
-        this.loadingIndicator.style.display = "none";
-      }
-      if (this.resultsList) {
-        this.resultsList.style.display = "block";
-      }
-    }
-  }
-
-  private requestResourcesFromIframe(iframe: Window): Promise<KubeResource[]> {
-    return new Promise((resolve, reject) => {
-      const requestId = Math.random().toString(36).substring(7);
-      const timeout = setTimeout(() => {
-        cleanup();
-        reject(new Error("The cluster did not answer in time"));
-      }, 30000); // every store has its own, shorter limit in the cluster frame
-
-      const messageHandler = (event: MessageEvent) => {
-        if (event.data?.type === "k-menu-resources-response" && event.data?.requestId === requestId) {
-          cleanup();
-
-          if (event.data.error) {
-            reject(new Error(event.data.error));
-          } else {
-            resolve(event.data.resources || []);
-          }
-        }
-      };
-
-      const cleanup = () => {
-        clearTimeout(timeout);
-        window.removeEventListener("message", messageHandler);
-      };
-
-      window.addEventListener("message", messageHandler);
-
-      // Send request to iframe
-      console.log("[K-MENU] Sending resource request to iframe with ID:", requestId);
-      iframe.postMessage(
-        {
-          type: "k-menu-get-resources",
-          requestId: requestId,
-        },
-        "*",
-      );
-    });
-  }
-
-  private buildNavigationCommands(): Command[] {
-    const discoveredCommands: Command[] = [];
-
-    // Add cluster switching commands (available from anywhere)
-    console.log("[K-MENU] Current URL:", window.location.href);
-    console.log("[K-MENU] Building cluster switching commands");
-
-    try {
-      const Catalog = Renderer.Catalog;
-      console.log("[K-MENU] Catalog API available:", !!Catalog);
-      console.log("[K-MENU] catalogEntities available:", !!Catalog?.catalogEntities);
-
-      if (Catalog && Catalog.catalogEntities) {
-        // Try to get catalog entities
-        let clusters;
-        try {
-          clusters = Catalog.catalogEntities.getItemsForApiKind("entity.k8slens.dev/v1alpha1", "KubernetesCluster");
-          console.log("[K-MENU] Successfully retrieved clusters:", clusters);
-        } catch (err) {
-          console.warn("[K-MENU] Error getting catalog entities:", err);
-          clusters = null;
+        if (!this.isOpen) {
+          this.useContextOfRootWindow();
         }
 
-        // Add commands for each cluster
-        if (Array.isArray(clusters) && clusters.length > 0) {
-          // Several kubeconfig files can hold a context of the same name (a
-          // backup of ~/.kube/config, say); name the file then.
-          const nameCounts = new Map<string, number>();
-          for (const cluster of clusters as any[]) {
-            const name = cluster?.metadata?.name;
-            if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
-          }
-
-          clusters.forEach((cluster: any) => {
-            console.log("[K-MENU] Processing cluster:", cluster);
-            if (cluster && cluster.metadata && cluster.metadata.name) {
-              const clusterName = cluster.metadata.name;
-              // Try multiple possible ID fields
-              const clusterId = cluster.id || cluster.metadata.uid || cluster.metadata.name;
-
-              console.log(
-                `[K-MENU] Cluster ID candidates - id: ${cluster.id}, uid: ${cluster.metadata.uid}, using: ${clusterId}`,
-              );
-
-              discoveredCommands.push({
-                id: `cluster-${clusterId}`,
-                label: `cluster ${clusterName}`,
-                description:
-                  (nameCounts.get(clusterName) ?? 0) > 1 && cluster.metadata.labels?.file
-                    ? `Switch to cluster: ${clusterName} (${cluster.metadata.labels.file})`
-                    : `Switch to cluster: ${clusterName}`,
-                requiresResource: false,
-                execute: async () => {
-                  console.log(`[K-MENU] Switching to cluster: ${clusterName} (${clusterId})`);
-
-                  // Get the current cluster ID to check if we're switching
-                  const currentClusterId = this.currentClusterId;
-                  const isCurrentCluster = currentClusterId === clusterId;
-
-                  console.log(`[K-MENU] Current cluster: ${currentClusterId}, Target cluster: ${clusterId}`);
-
-                  if (isCurrentCluster) {
-                    console.log(`[K-MENU] Already in target cluster, no navigation needed`);
-                    return;
-                  }
-
-                  // Use NavigationService for cluster navigation
-                  try {
-                    NavigationService.navigateToCluster(clusterId);
-                  } catch (err) {
-                    console.error(`[K-MENU] Navigation failed:`, err);
-                    console.error(`[K-MENU] Error details:`, err);
-                  }
-                },
-              });
-
-              console.log(`[K-MENU] Added cluster command: /cluster ${clusterName}`);
-            }
-          });
-        } else {
-          console.log("[K-MENU] No clusters found or clusters is not an array");
-        }
-      } else {
-        console.log("[K-MENU] Catalog or catalogEntities not available");
-      }
-    } catch (error) {
-      console.warn("[K-MENU] Error building cluster commands:", error);
-    }
-
-    // Sort commands alphabetically by label
-    discoveredCommands.sort((a, b) => a.label.localeCompare(b.label));
-
-    console.log(`[K-MENU] Built ${discoveredCommands.length} navigation commands`);
-    return discoveredCommands;
-  }
-
-  private initializeCommands() {
-    // Dynamically build navigation commands from resource kinds
-    const navigationCommands = this.buildNavigationCommands();
-
-    this.availableCommands = [
-      ...navigationCommands,
-      // Resource action commands
-      {
-        id: "logs",
-        label: "logs",
-        description: "View pod logs",
-        requiresResource: true,
-        resourceTypes: ["Pod"],
-        execute: async (resource) => {
-          if (resource && resource.kind === "Pod") {
-            console.log("[K-MENU] Opening logs for pod:", resource.name, "in namespace:", resource.namespace);
-
-            try {
-              await this.openPodLogs(resource);
-            } catch (error) {
-              console.error("[K-MENU] Failed to open pod logs:", error);
-              alert(`Failed to open logs: ${error instanceof Error ? error.message : String(error)}`);
-            }
-          }
-        },
+        this.toggle();
       },
-      {
-        id: "describe",
-        label: "describe",
-        description: "Show detailed resource information",
-        requiresResource: true,
-        execute: (resource) => {
-          if (resource) {
-            console.log("[K-MENU] Describing resource:", resource.name);
-
-            // Use stored cluster ID
-            if (!this.currentClusterId) {
-              console.error("[K-MENU] Not in cluster context");
-              return;
-            }
-
-            // Use NavigationService for resource navigation
-            NavigationService.navigateToResource(this.currentClusterId, resource as K8sResource);
-          }
-        },
-      },
-      {
-        id: "delete",
-        label: "delete",
-        description: "Delete the selected resource (requires confirmation)",
-        requiresResource: true,
-        execute: async (resource) => {
-          if (resource) {
-            const resourceName = resource.namespace
-              ? `${resource.kind}/${resource.namespace}/${resource.name}`
-              : `${resource.kind}/${resource.name}`;
-
-            const confirmed = confirm(
-              `⚠️ Are you sure you want to delete ${resourceName}?\n\nThis action cannot be undone.`,
-            );
-
-            if (confirmed) {
-              console.log("[K-MENU] Deleting resource:", resource.name);
-
-              try {
-                await this.deleteResource(resource);
-                alert(`✓ Successfully deleted ${resourceName}`);
-                // Refresh the resource list
-                await this.refreshResources();
-              } catch (err) {
-                console.error("[K-MENU] Error deleting resource:", err);
-                alert(`✗ Failed to delete ${resourceName}: ${err}`);
-              }
-            }
-          }
-        },
-      },
-      {
-        id: "refresh",
-        label: "refresh",
-        description: "Reload all resources from the cluster",
-        requiresResource: false,
-        execute: async () => {
-          console.log("[K-MENU] Refreshing resources...");
-
-          // Show loading indicator
-          if (this.loadingIndicator) {
-            this.loadingIndicator.style.display = "block";
-          }
-          if (this.resultsList) {
-            this.resultsList.style.display = "none";
-          }
-
-          try {
-            await this.refreshResources();
-            alert("✓ Resources refreshed successfully!");
-          } catch (err) {
-            console.error("[K-MENU] Error refreshing:", err);
-            alert(`✗ Failed to refresh resources: ${err}`);
-          } finally {
-            // Hide loading indicator
-            if (this.loadingIndicator) {
-              this.loadingIndicator.style.display = "none";
-            }
-            if (this.resultsList) {
-              this.resultsList.style.display = "block";
-            }
-          }
-        },
-      },
-    ];
+      { signal: this.lifetime.signal },
+    );
   }
 
   /**
    * The shortcut was pressed in the root window, not in a cluster frame: the
-   * context is the cluster the root window shows, if any. Without this the
-   * palette kept the cluster it was last opened in, also on the Catalog or the
-   * Welcome page, and its actions went to a frame that is not on screen.
+   * context is the cluster the root window shows, if any.
    */
   private useContextOfRootWindow() {
-    const match = window.location.pathname.match(/^\/cluster\/([a-f0-9]+)/);
-    const clusterId = match?.[1] ?? null;
+    const clusterId = window.location.pathname.match(/^\/cluster\/([a-f0-9]+)/)?.[1] ?? null;
     const frame = clusterId
       ? Array.from(document.querySelectorAll("iframe")).find((iframe) => {
           try {
@@ -494,246 +398,11 @@ export class KMenuPalette {
     this.activeIframeSource = frame?.contentWindow ?? null;
   }
 
-  private setupKeyboardListener() {
-    console.log("[K-MENU] Setting up keyboard listener in main window");
-    document.addEventListener(
-      "keydown",
-      (event: KeyboardEvent) => {
-        const preferences = KMenuPreferencesStore.getInstanceOrCreate<KMenuPreferencesStore>();
-
-        // Check if K-Menu is enabled
-        if (!preferences.enabled) {
-          return;
-        }
-
-        // Parse the keyboard shortcut
-        const shortcut = preferences.keyboardShortcut || "Cmd+K";
-        if (matchesShortcut(event, shortcut)) {
-          console.log("[K-MENU] Keyboard shortcut matched in main window:", shortcut);
-          event.preventDefault();
-          event.stopPropagation();
-          if (!this.isOpen) {
-            this.useContextOfRootWindow();
-          }
-          this.toggle();
-        }
-      },
-      { signal: this.lifetime.signal },
-    );
-    console.log("[K-MENU] Keyboard listener set up successfully");
-  }
-
-  private createDOM() {
-    // Create container
-    this.container = document.createElement("div");
-    this.container.id = "k-menu-palette-container";
-    this.container.style.cssText = "display: none;";
-
-    // Create backdrop
-    this.backdrop = document.createElement("div");
-    this.backdrop.style.cssText = `
-      position: fixed;
-      top: 0;
-      left: 0;
-      right: 0;
-      bottom: 0;
-      background-color: rgba(0, 0, 0, 0.5);
-      z-index: 9999;
-      display: flex;
-      align-items: flex-start;
-      justify-content: center;
-      padding-top: 20vh;
-      animation: fadeIn 0.15s ease-out;
-    `;
-
-    // Create modal
-    this.modal = document.createElement("div");
-    this.modal.style.cssText = `
-      background: #1e1e1e;
-      border: 1px solid #333;
-      border-radius: 8px;
-      width: 600px;
-      max-width: 90vw;
-      max-height: 60vh;
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
-      animation: slideDown 0.2s ease-out;
-      overflow: hidden;
-      display: flex;
-      flex-direction: column;
-    `;
-
-    // Create input container
-    const inputContainer = document.createElement("div");
-    inputContainer.style.cssText = `
-      padding: 16px;
-      border-bottom: 1px solid #333;
-    `;
-
-    // Create filter tags container
-    this.filterTagsContainer = document.createElement("div");
-    this.filterTagsContainer.style.cssText = `
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-      margin-bottom: 8px;
-      min-height: 0;
-    `;
-    this.filterTagsContainer.id = "k-menu-filter-tags";
-
-    // Create input
-    this.input = document.createElement("input");
-    this.input.type = "text";
-    this.input.placeholder = "Search resources or type / for commands (e.g., /pods, /services, /logs)";
-    this.input.style.cssText = `
-      width: 100%;
-      background: transparent;
-      border: none;
-      outline: none;
-      font-size: 16px;
-      color: #fff;
-      font-family: inherit;
-      padding: 8px 0;
-    `;
-    this.input.addEventListener("input", () => this.handleInput());
-    this.input.addEventListener("keydown", (e) => this.handleKeyDown(e));
-
-    // Create autocomplete hint (shown below input)
-    const autocompleteHint = document.createElement("div");
-    autocompleteHint.style.cssText = `
-      font-size: 12px;
-      color: #666;
-      margin-top: 4px;
-      min-height: 16px;
-    `;
-    autocompleteHint.id = "k-menu-autocomplete-hint";
-
-    inputContainer.appendChild(this.filterTagsContainer);
-    inputContainer.appendChild(this.input);
-    inputContainer.appendChild(autocompleteHint);
-
-    // Create results list
-    this.resultsList = document.createElement("div");
-    this.resultsList.style.cssText = `
-      overflow-y: auto;
-      max-height: calc(60vh - 100px);
-      padding: 8px 0;
-    `;
-
-    // Create loading indicator
-    this.loadingIndicator = document.createElement("div");
-    this.loadingIndicator.style.cssText = `
-      padding: 32px 16px;
-      text-align: center;
-      color: #888;
-      font-size: 14px;
-      display: none;
-    `;
-    this.loadingIndicator.innerHTML = `
-      <div style="display: inline-block; margin-bottom: 8px;">
-        <div style="
-          width: 24px;
-          height: 24px;
-          border: 3px solid #333;
-          border-top-color: #888;
-          border-radius: 50%;
-          animation: spin 0.8s linear infinite;
-        "></div>
-      </div>
-      <div>Loading resources...</div>
-    `;
-
-    // Create hint
-    const hint = document.createElement("div");
-    hint.style.cssText = `
-      padding: 12px 16px;
-      font-size: 13px;
-      color: #888;
-      border-top: 1px solid #333;
-    `;
-    hint.innerHTML = `
-      <span style="color: #666;">↑↓</span> Navigate
-      <span style="color: #666; margin-left: 12px;">Enter</span> Open
-      <span style="color: #666; margin-left: 12px;">Esc</span> Close
-    `;
-
-    // Assemble modal
-    this.modal.appendChild(inputContainer);
-    this.modal.appendChild(this.loadingIndicator);
-    this.modal.appendChild(this.resultsList);
-    this.modal.appendChild(hint);
-
-    // Assemble backdrop
-    this.backdrop.appendChild(this.modal);
-    this.backdrop.addEventListener("click", (e) => {
-      if (e.target === this.backdrop) {
-        this.close();
-      }
-    });
-
-    // Assemble container
-    this.container.appendChild(this.backdrop);
-    document.body.appendChild(this.container);
-
-    // Add CSS animations
-    const style = document.createElement("style");
-    style.textContent = `
-      @keyframes fadeIn {
-        from { opacity: 0; }
-        to { opacity: 1; }
-      }
-      @keyframes slideDown {
-        from { transform: translateY(-20px); opacity: 0; }
-        to { transform: translateY(0); opacity: 1; }
-      }
-      @keyframes spin {
-        from { transform: rotate(0deg); }
-        to { transform: rotate(360deg); }
-      }
-      .k-menu-result-item {
-        padding: 12px 16px;
-        cursor: pointer;
-        border-left: 3px solid transparent;
-        transition: all 0.1s;
-      }
-      .k-menu-result-item:hover {
-        background: #2a2a2a;
-        border-left-color: #007acc;
-      }
-      .k-menu-result-item.selected {
-        background: #2a2a2a;
-        border-left-color: #007acc;
-      }
-      .k-menu-result-title {
-        font-size: 14px;
-        color: #fff;
-        font-weight: 500;
-        margin-bottom: 4px;
-      }
-      .k-menu-result-meta {
-        font-size: 12px;
-        color: #888;
-      }
-      .k-menu-result-kind {
-        display: inline-block;
-        padding: 2px 6px;
-        background: #444;
-        border-radius: 3px;
-        font-size: 11px;
-        margin-right: 8px;
-        color: #aaa;
-      }
-      .k-menu-empty {
-        padding: 32px 16px;
-        text-align: center;
-        color: #666;
-        font-size: 14px;
-      }
-    `;
-    document.head.appendChild(style);
+  private get inCluster(): boolean {
+    return this.activeIframeSource !== null && this.currentClusterId !== null;
   }
 
   public toggle() {
-    console.log("[K-MENU] Toggle called, isOpen:", this.isOpen);
     if (this.isOpen) {
       this.close();
     } else {
@@ -741,1513 +410,949 @@ export class KMenuPalette {
     }
   }
 
-  public async open() {
-    console.log("[K-MENU] ========== OPENING PALETTE ==========");
-    console.log("[K-MENU] Active iframe source:", !!this.activeIframeSource);
-    console.log("[K-MENU] Current cluster ID:", this.currentClusterId);
-
+  public open() {
     this.isOpen = true;
-    if (this.container) {
-      this.container.style.display = "block";
-      console.log("[K-MENU] Container displayed");
-    } else {
-      console.error("[K-MENU] Container is null!");
-    }
+    this.mode = { name: "search" };
+    this.filters = [];
+    this.busy = null;
+    this.actionError = null;
+    this.input.value = "";
+    this.selectedKey = null;
+    this.clusters = this.readClusters();
+    this.container.style.display = "block";
 
-    // Focus input
-    setTimeout(() => {
-      if (this.input) {
-        this.input.focus();
-        console.log("[K-MENU] Input focused");
-      } else {
-        console.error("[K-MENU] Input is null!");
-      }
-    }, 100);
+    // Focus at once, so that what is typed right after the shortcut lands here.
+    window.focus();
+    this.input.focus();
 
-    // Initialize/refresh commands (including cluster switching)
-    // Do this on every open to ensure Catalog API is available
-    this.initializeCommands();
-
-    // Check if we're in a cluster context
-    // We're in cluster context if we have an active iframe (message was sent) or cluster ID is set
-    const inCluster = this.activeIframeSource !== null || this.currentClusterId !== null;
-
-    console.log("[K-MENU] In cluster context:", inCluster);
-
-    // Load resources only if in a cluster context
-    if (inCluster) {
-      console.log("[K-MENU] Loading resources for cluster...");
-      await this.loadResources();
-    } else {
-      console.log("[K-MENU] Global mode - no resources to load");
-      // In global mode, just show the command list
+    if (!this.inCluster) {
       this.allResources = [];
       this.loadState = "idle";
       this.loadError = null;
+      this.render();
+      return;
     }
 
-    this.renderResults();
-    console.log("[K-MENU] ========== PALETTE OPENED ==========");
+    const cached = this.resourceCache.get(this.currentClusterId!);
+
+    // Show the last list at once and refresh it in the background; nothing of
+    // another cluster may stay in the list while this one loads.
+    this.allResources = cached ?? [];
+    void this.loadResources(cached !== undefined);
   }
 
   public close() {
-    console.log("[K-MENU] Closing palette...");
-
-    // Clear debounce timer
-    if (this.searchDebounceTimer !== null) {
-      clearTimeout(this.searchDebounceTimer);
-      this.searchDebounceTimer = null;
-    }
-
     this.isOpen = false;
-    if (this.container) {
-      this.container.style.display = "none";
-    }
-    if (this.input) {
-      this.input.value = "";
-    }
-    this.results = [];
-    this.selectedIndex = 0;
-
-    // Clear active filters
-    this.activeFilters = [];
-    this.renderFilterTags();
+    this.container.style.display = "none";
+    this.input.value = "";
+    this.filters = [];
+    this.rows = [];
+    this.mode = { name: "search" };
   }
 
-  // Helper function to fetch with retry and exponential backoff
-  private async fetchWithRetry<T>(
-    fetchFn: () => Promise<T>,
-    resourceKind: string,
-    maxRetries: number = 3,
-    initialDelayMs: number = 500,
-  ): Promise<T | null> {
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        return await fetchFn();
-      } catch (err) {
-        if (attempt === maxRetries) {
-          console.error(`[K-MENU] Failed to fetch ${resourceKind} after ${maxRetries + 1} attempts:`, err);
-          return null;
-        }
+  // ---------------------------------------------------------------------------
+  // Data
 
-        const delayMs = initialDelayMs * Math.pow(2, attempt);
-        console.warn(
-          `[K-MENU] Failed to fetch ${resourceKind} (attempt ${attempt + 1}/${maxRetries + 1}), retrying in ${delayMs}ms...`,
-          err,
-        );
+  private async loadResources(background: boolean): Promise<void> {
+    const clusterId = this.currentClusterId;
+    const frame = this.activeIframeSource;
 
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
-      }
-    }
-    return null;
-  }
+    if (!clusterId || !frame) return;
 
-  private async loadResources() {
-    // If we have an active cluster context, load resources via IPC
-    if (this.activeIframeSource || this.currentClusterId) {
-      // Check if we have cached resources for this cluster
-      const hasCache = this.currentClusterId && this.resourceCache.has(this.currentClusterId);
+    this.loadState = background ? "refreshing" : "loading";
+    this.loadError = null;
+    this.render();
 
-      if (hasCache) {
-        // Use cached resources immediately
-        this.allResources = this.resourceCache.get(this.currentClusterId!)!;
-        console.log(`[K-MENU] ✓ Using cache (${this.allResources.length} resources) - refreshing in background`);
-
-        // Render results immediately with cached data
-        this.renderResults();
-
-        // Refresh in background (don't show loading, don't await)
-        this.loadResourcesViaIPC(false);
-      } else {
-        // No cache, show loading and fetch
-        console.log("[K-MENU] ✗ No cache - fetching resources");
-        // Nothing of another cluster may stay in the list while this one loads.
-        this.allResources = [];
-        await this.loadResourcesViaIPC(true);
-      }
-      return;
-    }
-
-    // Otherwise, we're in the main window (catalog/no cluster context)
-    console.log("[K-MENU] Not in cluster context - no resources to load");
-    this.allResources = [];
-    this.handleInput();
-  }
-
-  // Old implementation kept for reference - not used anymore
-  // @ts-ignore
-  private async loadResourcesOldImpl() {
     try {
-      // Show loading indicator
-      if (this.loadingIndicator) {
-        this.loadingIndicator.style.display = "block";
-      }
-      if (this.resultsList) {
-        this.resultsList.style.display = "none";
-      }
-
-      this.allResources = [];
-
-      // Get all store properties from Renderer.K8sApi that end with 'Store'
-      const K8sApi = Renderer.K8sApi as any;
-
-      // Debug: log all keys
-      const allKeys = Object.keys(K8sApi);
-      console.log("[K-MENU] All K8sApi keys:", allKeys);
-
-      const storeKeys = allKeys.filter((key) => key.endsWith("Store"));
-      console.log("[K-MENU] Store keys found:", storeKeys);
-
-      // Manually build the stores list from known Freelens exports
-      const stores = [
-        // Workloads
-        { store: K8sApi.podsStore, kind: "Pod" },
-        { store: K8sApi.deploymentStore, kind: "Deployment" },
-        { store: K8sApi.statefulSetStore, kind: "StatefulSet" },
-        { store: K8sApi.daemonSetStore, kind: "DaemonSet" },
-        { store: K8sApi.replicaSetStore, kind: "ReplicaSet" },
-        { store: K8sApi.jobStore, kind: "Job" },
-        { store: K8sApi.cronJobStore, kind: "CronJob" },
-        // Network
-        { store: K8sApi.serviceStore, kind: "Service" },
-        { store: K8sApi.ingressStore, kind: "Ingress" },
-        { store: K8sApi.networkPolicyStore, kind: "NetworkPolicy" },
-        // Config & Storage
-        { store: K8sApi.configMapStore, kind: "ConfigMap" },
-        { store: K8sApi.secretsStore, kind: "Secret" },
-        { store: K8sApi.persistentVolumeStore, kind: "PersistentVolume" },
-        { store: K8sApi.pvcStore, kind: "PersistentVolumeClaim" },
-        { store: K8sApi.storageClassStore, kind: "StorageClass" },
-        // Access Control
-        { store: K8sApi.serviceAccountsStore, kind: "ServiceAccount" },
-        { store: K8sApi.roleStore, kind: "Role" },
-        { store: K8sApi.roleBindingStore, kind: "RoleBinding" },
-        { store: K8sApi.clusterRoleStore, kind: "ClusterRole" },
-        { store: K8sApi.clusterRoleBindingStore, kind: "ClusterRoleBinding" },
-        // Cluster
-        { store: K8sApi.namespaceStore, kind: "Namespace" },
-        { store: K8sApi.nodesStore, kind: "Node" },
-        { store: K8sApi.limitRangeStore, kind: "LimitRange" },
-        { store: K8sApi.resourceQuotaStore, kind: "ResourceQuota" },
-      ].filter(({ store }) => store && store.api);
-
-      console.log(`[K-MENU] Using ${stores.length} registered stores`);
-
-      // Also try to add any additional stores we find dynamically
-      storeKeys.forEach((key) => {
-        const store = K8sApi[key];
-        if (store && store.api && store.api.kind) {
-          const kind = store.api.kind;
-          // Only add if not already in the list
-          if (!stores.find((s) => s.kind === kind)) {
-            console.log(`[K-MENU] Found additional store: ${key} (${kind})`);
-            stores.push({ store, kind });
-          }
-        }
-      });
-
-      // Fetch resources from each store with retry logic in parallel
-      const fetchPromises = stores.map(async ({ store, kind }) => {
-        console.log(`[K-MENU] Fetching ${kind}...`);
-
-        // Use retry logic to fetch from store's API
-        const items = await this.fetchWithRetry(
-          async () => {
-            if (!store || !store.api) {
-              throw new Error(`Store or API not available for ${kind}`);
-            }
-            // Call the store's list method through its API
-            return await store.api.list();
-          },
-          kind,
-          3, // max retries
-          500, // initial delay in ms (500ms, 1s, 2s)
-        );
-
-        console.log(`[K-MENU] Fetched ${items?.length || 0} ${kind} items`);
-
-        if (items?.length) {
-          return items.map((item: any) => ({
-            kind,
-            name: item.metadata?.name || item.getName?.() || "unknown",
-            namespace: item.metadata?.namespace || item.getNs?.() || undefined,
-            uid: item.metadata?.uid || item.getId?.() || "",
-            apiVersion: item.apiVersion || "",
-          }));
-        }
-
-        return [];
-      });
-
-      // Wait for all fetches to complete
-      const resourceArrays = await Promise.all(fetchPromises);
-
-      // Flatten the arrays into a single list
-      this.allResources = resourceArrays.flat();
-
-      const breakdown = this.allResources.reduce(
-        (acc, r) => {
-          acc[r.kind] = (acc[r.kind] || 0) + 1;
-          return acc;
-        },
-        {} as { [key: string]: number },
+      const { resources = [] } = await requestFromFrame<{ resources?: K8sResource[] }>(
+        frame,
+        frameRequestTypes.list,
+        {},
+        30000, // every store has its own, shorter limit in the cluster frame
+        "The cluster did not answer in time",
       );
 
-      console.log(`[K-MENU] Loaded ${this.allResources.length} total resources`);
-      console.log(`[K-MENU] Resource breakdown:`, breakdown);
+      this.resourceCache.set(clusterId, resources);
 
-      const resourceTypes = Object.keys(breakdown).length;
-      console.log(`[K-MENU] Found ${resourceTypes} different resource types`);
+      // The user may have switched cluster while this was loading.
+      if (clusterId !== this.currentClusterId) return;
 
-      if (resourceTypes === 0) {
-        console.warn(`[K-MENU] No resources found. Check cluster connection.`);
-      }
+      this.allResources = resources;
+      this.loadState = "idle";
+      // "deploy:" typed before the kinds were known.
+      this.applyKindPrefix();
+    } catch (error) {
+      console.error("[K-MENU] Error loading resources:", error);
 
-      // Cache the resources for this cluster
-      if (this.currentClusterId) {
-        this.resourceCache.set(this.currentClusterId, this.allResources);
-        console.log(`[K-MENU] Cached resources for cluster ${this.currentClusterId}`);
-      }
-    } catch (err) {
-      console.error("[K-MENU] Error loading resources:", err);
-    } finally {
-      // Hide loading indicator
-      if (this.loadingIndicator) {
-        this.loadingIndicator.style.display = "none";
-      }
-      if (this.resultsList) {
-        this.resultsList.style.display = "block";
-      }
+      if (clusterId !== this.currentClusterId) return;
 
-      // Trigger initial search/render
-      this.handleInput();
+      // A failed refresh keeps the resources already shown; only a first load
+      // that fails leaves the list empty, and then says why.
+      this.loadState = this.allResources.length === 0 ? "error" : "idle";
+      this.loadError = error instanceof Error ? error.message : String(error);
     }
+
+    this.render();
   }
 
-  // Method to refresh cache for current cluster
-  public async refreshResources() {
-    if (this.currentClusterId) {
-      this.resourceCache.delete(this.currentClusterId);
-      await this.loadResources();
-      this.renderResults();
-      console.log("[K-MENU] Resources refreshed");
-    }
-  }
+  private readClusters(): ClusterEntry[] {
+    let entities: any[] = [];
 
-  private handleInput() {
-    // Update autocomplete hint
-    this.updateAutocompleteHint();
-
-    // Clear existing debounce timer
-    if (this.searchDebounceTimer !== null) {
-      clearTimeout(this.searchDebounceTimer);
+    try {
+      entities = Renderer.Catalog.catalogEntities.getItemsForApiKind(
+        "entity.k8slens.dev/v1alpha1",
+        "KubernetesCluster",
+      ) as any[];
+    } catch (error) {
+      console.warn("[K-MENU] Could not read the clusters from the catalog:", error);
     }
 
-    // Debounce the search
-    this.searchDebounceTimer = window.setTimeout(() => {
-      this.performSearch();
-      this.searchDebounceTimer = null;
-    }, this.DEBOUNCE_DELAY);
-  }
+    // Several kubeconfig files can hold a context of the same name (a backup
+    // of ~/.kube/config, say); name the file then.
+    const nameCounts = new Map<string, number>();
 
-  private updateAutocompleteHint() {
-    const query = this.input?.value || "";
-
-    // Check if user is in command mode (starts with /)
-    if (query.startsWith("/")) {
-      this.isCommandMode = true;
-
-      // Parse command with optional search query: /logs nginx
-      const commandMatch = query.match(/^\/(\w+)(?:\s+(.+))?$/);
-
-      if (commandMatch) {
-        const commandName = commandMatch[1].toLowerCase();
-        const searchQuery = commandMatch[2] || "";
-
-        // Find matching command
-        const matchingCommand = this.availableCommands.find(
-          (cmd) => cmd.id === commandName || cmd.label.toLowerCase().startsWith(commandName),
-        );
-
-        if (matchingCommand) {
-          this.activeCommand = matchingCommand;
-
-          // Check if the search query contains a filter pattern (kind:, namespace:, node:)
-          const filterMatch = searchQuery.match(/^(kind|namespace|node):(.*)$/i);
-
-          if (filterMatch) {
-            const filterType = filterMatch[1].toLowerCase() as "kind" | "namespace" | "node";
-            const filterValue = filterMatch[2].trim();
-
-            // Store filter type for keyboard navigation
-            this.autocompleteFilterType = filterType;
-
-            if (filterValue === "") {
-              // Show suggestions for this filter type
-              let suggestions: string[] = [];
-
-              switch (filterType) {
-                case "kind":
-                  // Only show kinds that match the command's resource types
-                  if (matchingCommand.resourceTypes) {
-                    suggestions = matchingCommand.resourceTypes.sort();
-                  } else {
-                    suggestions = Array.from(new Set(this.allResources.map((r) => r.kind)))
-                      .sort()
-                      .slice(0, 10);
-                  }
-                  break;
-                case "namespace":
-                  suggestions = Array.from(
-                    new Set(this.allResources.filter((r) => r.namespace).map((r) => r.namespace!)),
-                  )
-                    .sort()
-                    .slice(0, 10);
-                  break;
-                case "node":
-                  suggestions = Array.from(
-                    new Set(this.allResources.filter((r) => r.kind === "Node").map((r) => r.name)),
-                  )
-                    .sort()
-                    .slice(0, 10);
-                  break;
-              }
-
-              this.autocompleteSuggestions = suggestions;
-              if (this.autocompleteSelectedIndex === -1 && suggestions.length > 0) {
-                this.autocompleteSelectedIndex = 0;
-              }
-              this.renderAutocompleteHint();
-              return;
-            } else {
-              // Show matching suggestions as user types
-              let allValues: string[] = [];
-
-              switch (filterType) {
-                case "kind":
-                  if (matchingCommand.resourceTypes) {
-                    allValues = matchingCommand.resourceTypes;
-                  } else {
-                    allValues = Array.from(new Set(this.allResources.map((r) => r.kind)));
-                  }
-                  break;
-                case "namespace":
-                  allValues = Array.from(
-                    new Set(this.allResources.filter((r) => r.namespace).map((r) => r.namespace!)),
-                  );
-                  break;
-                case "node":
-                  allValues = Array.from(
-                    new Set(this.allResources.filter((r) => r.kind === "Node").map((r) => r.name)),
-                  );
-                  break;
-              }
-
-              const suggestions = rankSuggestions(allValues, filterValue, 10);
-
-              this.autocompleteSuggestions = suggestions;
-              if (this.autocompleteSelectedIndex === -1 && suggestions.length > 0) {
-                this.autocompleteSelectedIndex = 0;
-              }
-              this.renderAutocompleteHint();
-              return;
-            }
-          }
-
-          // No filter pattern, just regular search query
-          if (searchQuery) {
-            // If command doesn't require a resource, just show filtered commands
-            if (!matchingCommand.requiresResource) {
-              this.activeCommand = null;
-              this.commandSearchQuery = "";
-              this.autocompleteFilterType = null;
-              this.autocompleteSuggestions = [];
-              this.autocompleteSelectedIndex = -1;
-              this.renderCommandList();
-              return;
-            }
-
-            // Command requires a resource, show resource list
-            this.commandSearchQuery = searchQuery;
-            this.autocompleteFilterType = null;
-            this.autocompleteSuggestions = [];
-            this.autocompleteSelectedIndex = -1;
-            this.renderCommandResourceList();
-            return;
-          }
-        }
-      }
-
-      // Just showing command list
-      this.activeCommand = null;
-      this.commandSearchQuery = "";
-      this.autocompleteFilterType = null;
-      this.autocompleteSuggestions = [];
-      this.autocompleteSelectedIndex = -1;
-      this.renderCommandList();
-      return;
-    } else {
-      this.isCommandMode = false;
-      this.activeCommand = null;
-      this.commandSearchQuery = "";
+    for (const entity of entities) {
+      const name = entity?.metadata?.name;
+      if (name) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
     }
 
-    // Check if user is typing a filter (kind:, namespace:, node:)
-    const filterMatch = query.match(/^(kind|namespace|node):(.*)$/i);
+    return entities
+      .filter((entity) => entity?.metadata?.name)
+      .map((entity) => {
+        const name: string = entity.metadata.name;
+        const file: string | undefined = entity.metadata.labels?.file;
+        const phase: string | undefined = entity.status?.phase;
+        const meta = [phase, (nameCounts.get(name) ?? 0) > 1 ? file : undefined].filter(Boolean).join(" · ");
 
-    if (filterMatch) {
-      const filterType = filterMatch[1].toLowerCase() as "kind" | "namespace" | "node";
-      const filterValue = filterMatch[2].trim();
-
-      // Store filter type for keyboard navigation
-      this.autocompleteFilterType = filterType;
-
-      if (filterValue === "") {
-        // Show suggestions for this filter type
-        let suggestions: string[] = [];
-
-        switch (filterType) {
-          case "kind":
-            suggestions = Array.from(new Set(this.allResources.map((r) => r.kind)))
-              .sort()
-              .slice(0, 10);
-            break;
-          case "namespace":
-            suggestions = Array.from(new Set(this.allResources.filter((r) => r.namespace).map((r) => r.namespace!)))
-              .sort()
-              .slice(0, 10);
-            break;
-          case "node":
-            suggestions = Array.from(new Set(this.allResources.filter((r) => r.kind === "Node").map((r) => r.name)))
-              .sort()
-              .slice(0, 10);
-            break;
-        }
-
-        this.autocompleteSuggestions = suggestions;
-        if (this.autocompleteSelectedIndex === -1 && suggestions.length > 0) {
-          this.autocompleteSelectedIndex = 0;
-        }
-        this.renderAutocompleteHint();
-      } else {
-        // Show matching suggestions as user types
-        let suggestions: string[] = [];
-
-        switch (filterType) {
-          case "kind":
-            suggestions = rankSuggestions(
-              this.allResources.map((r) => r.kind),
-              filterValue,
-              8,
-            );
-            break;
-          case "namespace":
-            suggestions = rankSuggestions(
-              this.allResources.filter((r) => r.namespace).map((r) => r.namespace!),
-              filterValue,
-              8,
-            );
-            break;
-          case "node":
-            suggestions = rankSuggestions(
-              this.allResources.filter((r) => r.kind === "Node").map((r) => r.name),
-              filterValue,
-              8,
-            );
-            break;
-        }
-
-        this.autocompleteSuggestions = suggestions;
-        if (this.autocompleteSelectedIndex === -1 && suggestions.length > 0) {
-          this.autocompleteSelectedIndex = 0;
-        }
-        this.renderAutocompleteHint();
-      }
-    } else {
-      // Reset autocomplete state
-      this.autocompleteSuggestions = [];
-      this.autocompleteSelectedIndex = -1;
-      this.autocompleteFilterType = null;
-
-      const hintElement = document.getElementById("k-menu-autocomplete-hint");
-      if (hintElement) {
-        hintElement.textContent = "";
-      }
-    }
-  }
-
-  private renderAutocompleteHint() {
-    const hintElement = document.getElementById("k-menu-autocomplete-hint");
-    if (!hintElement) return;
-
-    if (this.autocompleteSuggestions.length === 0) {
-      hintElement.textContent = "";
-      return;
-    }
-
-    // Render suggestions with selected one highlighted
-    hintElement.innerHTML = `${this.autocompleteSuggestions
-      .map((s, index) => {
-        const isSelected = index === this.autocompleteSelectedIndex;
-        return `<span style="
-        color: ${isSelected ? "#fff" : "#888"};
-        background: ${isSelected ? "#3a3a3a" : "transparent"};
-        cursor: pointer;
-        margin-right: 8px;
-        padding: 2px 6px;
-        border-radius: 3px;
-        font-weight: ${isSelected ? "bold" : "normal"};
-      ">${s}</span>`;
+        return { id: entity.getId?.() ?? entity.metadata.uid ?? name, name, meta: meta || undefined };
       })
-      .join("")}`;
-
-    // Add click handlers to suggestions
-    hintElement.querySelectorAll("span").forEach((span, index) => {
-      span.addEventListener("click", () => {
-        if (this.autocompleteFilterType) {
-          this.addFilter(this.autocompleteFilterType, this.autocompleteSuggestions[index]);
-        }
-      });
-    });
+      .sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  private addFilter(type: "kind" | "namespace" | "node", value: string) {
-    // Check if filter already exists
-    const exists = this.activeFilters.some((f) => f.type === type && f.value === value);
-    if (exists) return;
+  // ---------------------------------------------------------------------------
+  // Views
 
-    // Add the filter
-    this.activeFilters.push({ type, value });
+  private computeView(): View {
+    if (this.mode.name === "actions") return this.actionsView(this.mode.resource);
+    if (this.mode.name === "confirm-delete") return this.confirmDeleteView(this.mode.resource);
 
-    // Clear input and autocomplete state
-    if (this.input) {
-      this.input.value = "";
-    }
-    this.autocompleteSuggestions = [];
-    this.autocompleteSelectedIndex = -1;
-    this.autocompleteFilterType = null;
+    const text = this.input.value;
 
-    // Update UI
-    this.renderFilterTags();
-    this.performSearch();
-    this.updateAutocompleteHint();
-
-    // Focus input
-    this.input?.focus();
-  }
-
-  private removeFilter(type: "kind" | "namespace" | "node", value: string) {
-    this.activeFilters = this.activeFilters.filter((f) => !(f.type === type && f.value === value));
-    this.renderFilterTags();
-    this.performSearch();
-  }
-
-  private renderFilterTags() {
-    if (!this.filterTagsContainer) return;
-
-    // Clear existing tags
-    this.filterTagsContainer.innerHTML = "";
-
-    // Hide container if no filters
-    if (this.activeFilters.length === 0) {
-      this.filterTagsContainer.style.minHeight = "0";
-      this.filterTagsContainer.style.marginBottom = "0";
-      return;
+    // Outside a cluster there is nothing to search; what is typed looks for a
+    // command or a cluster to switch to.
+    if (text.startsWith("/") || !this.inCluster) {
+      return this.commandView(text.startsWith("/") ? text.slice(1) : text);
     }
 
-    this.filterTagsContainer.style.minHeight = "";
-    this.filterTagsContainer.style.marginBottom = "8px";
-
-    // Create tags for each filter
-    this.activeFilters.forEach((filter) => {
-      const tag = document.createElement("div");
-      tag.style.cssText = `
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        background: #3a3a3a;
-        color: #e1e1e1;
-        border: 1px solid #555;
-        padding: 4px 10px;
-        border-radius: 4px;
-        font-size: 12px;
-        cursor: default;
-        transition: all 0.2s;
-      `;
-
-      const label = document.createElement("span");
-      label.textContent = `${filter.type}:${filter.value}`;
-
-      const removeBtn = document.createElement("span");
-      removeBtn.textContent = "×";
-      removeBtn.style.cssText = `
-        cursor: pointer;
-        font-size: 18px;
-        font-weight: bold;
-        opacity: 0.6;
-        line-height: 1;
-        margin-left: 2px;
-        transition: opacity 0.2s;
-      `;
-      removeBtn.addEventListener("mouseenter", () => {
-        removeBtn.style.opacity = "1";
-        tag.style.background = "#444";
-        tag.style.borderColor = "#666";
-      });
-      removeBtn.addEventListener("mouseleave", () => {
-        removeBtn.style.opacity = "0.6";
-        tag.style.background = "#3a3a3a";
-        tag.style.borderColor = "#555";
-      });
-      removeBtn.addEventListener("click", () => {
-        this.removeFilter(filter.type, filter.value);
-      });
-
-      tag.appendChild(label);
-      tag.appendChild(removeBtn);
-      this.filterTagsContainer?.appendChild(tag);
-    });
+    return this.searchView(text, "", undefined);
   }
 
-  private performSearch() {
-    // Don't run search in command mode
-    if (this.isCommandMode) {
-      return;
+  /**
+   * Resources matching `text`, or the values of the filter being typed in it
+   * (`kind:dep`). `prefix` is what stands before the text in the input
+   * ("/logs "), kept when a filter is added; a command limits the kinds.
+   */
+  private searchView(text: string, prefix: string, command: CommandDefinition | undefined): View {
+    const pool = command?.kinds
+      ? this.allResources.filter((resource) => command.kinds!.includes(resource.kind))
+      : this.allResources;
+    const typedFilter = parseFilterInput(text);
+
+    if (typedFilter) {
+      return this.filterValueView(typedFilter.type, typedFilter.value, pool, prefix, command);
     }
 
-    const query = this.input?.value || "";
+    const results = searchResources(pool, text, this.filters);
+    const terms = searchTerms(text);
+    const recentResources =
+      !text && this.filters.length === 0 && !command
+        ? this.recentUids()
+            .map((uid) => results.find(({ resource }) => resource.uid === uid)?.resource)
+            .filter((resource): resource is K8sResource => resource !== undefined)
+        : [];
+    const recentSet = new Set(recentResources);
+    const ordered = [...recentResources, ...results.map(({ resource }) => resource).filter((r) => !recentSet.has(r))];
 
-    // Start with all resources
-    let filteredResources = this.allResources;
+    // Tab after "k", "na" or "no" completes the filter keyword.
+    const keyword =
+      !prefix && /^\w+$/.test(text)
+        ? ["kind", "namespace", "node"].find((name) => name.startsWith(text.toLowerCase()))
+        : undefined;
 
-    // Apply active filters
-    this.activeFilters.forEach((filter) => {
-      switch (filter.type) {
-        case "kind":
-          filteredResources = filteredResources.filter((r) => r.kind.toLowerCase() === filter.value.toLowerCase());
-          break;
-        case "namespace":
-          filteredResources = filteredResources.filter(
-            (r) => r.namespace?.toLowerCase() === filter.value.toLowerCase(),
-          );
-          break;
-        case "node":
-          // For node filter, we'd need to know which resources are on which node
-          // For now, just match the node name if the resource is a Pod
-          // This would require additional data from the API
-          filteredResources = filteredResources.filter(
-            (r) => r.kind === "Node" && r.name.toLowerCase() === filter.value.toLowerCase(),
-          );
-          break;
+    const rows = ordered.slice(0, maxRows).map((resource): Row => {
+      const row = this.resourceRow(resource, terms, command);
+
+      if (recentResources.length > 0) {
+        row.section = recentSet.has(resource) ? "Recent" : "All resources";
       }
+
+      if (keyword) {
+        row.tab = { label: `${keyword}:`, run: () => this.setInput(`${keyword}:`) };
+      }
+
+      return row;
     });
 
-    // If no query, just show filtered results
-    if (!query) {
-      this.results = filteredResources.slice(0, 50).map((resource) => ({
-        resource,
-        displayText: this.getDisplayText(resource),
-        matchScore: 1,
-      }));
-    } else {
-      // Support space-separated search terms
-      const searchTerms = query
-        .toLowerCase()
-        .split(/\s+/)
-        .filter((term) => term.length > 0);
+    let status: string | undefined;
 
-      this.results = filteredResources
-        .map((resource) => {
-          const displayText = this.getDisplayText(resource);
-          const displayTextLower = displayText.toLowerCase();
-          const nameLower = resource.name.toLowerCase();
-          const kindLower = resource.kind.toLowerCase();
-          const namespaceLower = resource.namespace?.toLowerCase() || "";
-
-          // Check if all search terms match
-          let totalScore = 0;
-
-          for (const term of searchTerms) {
-            // Try exact substring match first (higher score)
-            if (displayTextLower.includes(term)) {
-              totalScore += 10;
-            } else if (nameLower.includes(term)) {
-              totalScore += 8;
-            } else if (kindLower.includes(term)) {
-              totalScore += 6;
-            } else if (namespaceLower.includes(term)) {
-              totalScore += 5;
-            } else {
-              // Try fuzzy match as fallback
-              const fuzzyScore = this.fuzzyMatch(displayTextLower, term);
-              if (fuzzyScore > 0) {
-                totalScore += fuzzyScore * 2;
-              } else {
-                // If any term doesn't match, return 0
-                return {
-                  resource,
-                  displayText,
-                  matchScore: 0,
-                };
-              }
-            }
-          }
-
-          return {
-            resource,
-            displayText,
-            matchScore: totalScore,
-          };
-        })
-        .filter((result) => result.matchScore > 0)
-        .sort((a, b) => b.matchScore - a.matchScore)
-        .slice(0, 50);
-    }
-
-    this.selectedIndex = 0;
-    this.renderResults();
-  }
-
-  private fuzzyMatch(text: string, query: string): number {
-    let score = 0;
-    let queryIndex = 0;
-
-    for (let i = 0; i < text.length && queryIndex < query.length; i++) {
-      if (text[i] === query[queryIndex]) {
-        score += 1;
-        queryIndex++;
-      }
-    }
-
-    if (queryIndex === query.length) {
-      // All query characters found
-      return score / query.length;
-    }
-
-    return 0;
-  }
-
-  private getDisplayText(resource: KubeResource): string {
-    if (resource.namespace) {
-      return `${resource.kind}/${resource.namespace}/${resource.name}`;
-    }
-    return `${resource.kind}/${resource.name}`;
-  }
-
-  private emptyListMessage(): string {
     if (this.allResources.length > 0) {
-      return "No resources found";
+      const [singular, plural] =
+        text || this.filters.length > 0 ? ["match", "matches"] : command?.kinds ? ["pod", "pods"] : ["resource"];
+      const total = count(results.length, singular, plural);
+
+      status = results.length > rows.length ? `Showing ${rows.length} of ${total}, type to narrow` : total;
     }
 
-    if (this.loadState === "loading") {
-      return "Loading resources...";
+    if (this.loadState === "refreshing") {
+      status = status ? `${status} · refreshing…` : "Refreshing…";
+    } else if (this.loadError && this.allResources.length > 0) {
+      status = `${status} · could not refresh: ${this.loadError}`;
     }
 
-    if (this.loadState === "error") {
-      return `Could not load the cluster's resources: ${this.loadError}. Close and reopen K-Menu to try again.`;
-    }
-
-    if (!this.activeIframeSource && !this.currentClusterId) {
-      return "Open a cluster to search its resources, or type / for commands";
-    }
-
-    return "This cluster has no resources to show";
+    return {
+      rows,
+      empty: this.emptyMessage(text, command),
+      loading: this.loadState === "loading" && this.allResources.length === 0,
+      status,
+      context: command ? `/${command.name}: ${command.description}` : undefined,
+      placeholder: command
+        ? `Search ${command.kinds ? "pods" : "resources"}`
+        : "Search resources · pod: deploy: ns: node: to filter · / for commands",
+    };
   }
 
-  private renderResults() {
-    if (!this.resultsList) return;
+  private filterValueView(
+    type: FilterType,
+    value: string,
+    pool: K8sResource[],
+    prefix: string,
+    command: CommandDefinition | undefined,
+  ): View {
+    // Every value is offered; the count is what it leaves with the filters
+    // already chosen.
+    const counts = filterValues(
+      pool.filter((resource) => matchesFilters(resource, this.filters)),
+      type,
+    );
+    const chosen = new Set(this.filters.filter((filter) => filter.type === type).map((filter) => filter.value));
+    const values = rankValues(filterValues(pool, type).keys(), value, type).filter(
+      (candidate) => !chosen.has(candidate),
+    );
 
-    this.resultsList.innerHTML = "";
+    return {
+      rows: values.slice(0, maxRows).map((candidate) => {
+        const add = () => this.addFilter({ type, value: candidate }, prefix);
 
-    if (this.results.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "k-menu-empty";
-      empty.textContent = this.emptyListMessage();
-      this.resultsList.appendChild(empty);
-      return;
+        return {
+          key: `filter:${type}:${candidate}`,
+          title: candidate,
+          ranges: matchRanges(candidate, searchTerms(value)),
+          badge: type,
+          aside: count(counts.get(candidate) ?? 0, type === "node" ? "pod" : "resource"),
+          enterLabel: "Add filter",
+          run: add,
+          tab: { label: "Add filter", run: add },
+        };
+      }),
+      empty:
+        this.allResources.length === 0
+          ? this.emptyMessage("", undefined)
+          : value
+            ? `No ${type} matches "${value}"`
+            : `No ${type} to filter by`,
+      loading: this.loadState === "loading" && this.allResources.length === 0,
+      status: values.length > maxRows ? `Showing ${maxRows} of ${count(values.length, type)}` : undefined,
+      context: command ? `/${command.name}: ${command.description}` : undefined,
+      placeholder: "",
+    };
+  }
+
+  /** "/lo nginx" → the command it names (a unique prefix will do) and what follows it. */
+  private parseCommand(text: string) {
+    const match = /^(\S*)(\s+)?(.*)$/s.exec(text)!;
+    const name = match[1].toLowerCase();
+    const hasArgument = match[2] !== undefined;
+    const available = commands.filter((command) => !command.needsCluster || this.inCluster);
+    const prefixed = available.filter((candidate) => candidate.name.startsWith(name));
+    const command = hasArgument
+      ? (available.find((candidate) => candidate.name === name) ?? (prefixed.length === 1 ? prefixed[0] : undefined))
+      : undefined;
+
+    return { name, hasArgument, argument: match[3], available, command };
+  }
+
+  private commandView(text: string): View {
+    const { name, argument, available, command } = this.parseCommand(text);
+
+    if (command?.argument === "cluster") {
+      return this.clusterView(argument);
     }
 
-    this.results.forEach((result, index) => {
-      const item = document.createElement("div");
-      item.className = "k-menu-result-item";
-      if (index === this.selectedIndex) {
-        item.classList.add("selected");
-      }
+    if (command?.argument === "resource") {
+      return this.searchView(argument, `/${command.name} `, command);
+    }
 
-      const title = document.createElement("div");
-      title.className = "k-menu-result-title";
-      title.textContent = result.resource.name;
+    const words = searchTerms(text);
+    const rows: Row[] = available
+      .filter((candidate) => candidate.name.startsWith(name))
+      .map((candidate) => {
+        const complete = () => this.setInput(`/${candidate.name} `);
 
-      const meta = document.createElement("div");
-      meta.className = "k-menu-result-meta";
-
-      const kindBadge = document.createElement("span");
-      kindBadge.className = "k-menu-result-kind";
-      kindBadge.textContent = result.resource.kind;
-
-      meta.appendChild(kindBadge);
-      if (result.resource.namespace) {
-        meta.appendChild(document.createTextNode(result.resource.namespace));
-      }
-
-      item.appendChild(title);
-      item.appendChild(meta);
-
-      item.addEventListener("click", () => {
-        this.selectResult(index);
+        return {
+          key: `command:${candidate.name}`,
+          section: "Commands",
+          title: `/${candidate.name}`,
+          ranges: name ? matchRanges(`/${candidate.name}`, [name]) : undefined,
+          meta: candidate.description,
+          enterLabel: candidate.argument ? "Choose" : "Run",
+          run: candidate.argument ? complete : () => this.runCommand(candidate),
+          tab: candidate.argument ? { label: "Complete", run: complete } : undefined,
+        };
       });
 
-      this.resultsList!.appendChild(item);
-    });
-  }
-
-  private handleKeyDown(event: KeyboardEvent) {
-    // Command mode navigation
-    if (this.isCommandMode) {
-      // Check if we're in autocomplete mode (showing filter suggestions)
-      if (this.autocompleteFilterType && this.autocompleteSuggestions.length > 0) {
-        switch (event.key) {
-          case "Tab":
-          case "ArrowDown":
-            event.preventDefault();
-            this.autocompleteSelectedIndex = Math.min(
-              this.autocompleteSelectedIndex + 1,
-              this.autocompleteSuggestions.length - 1,
-            );
-            this.renderAutocompleteHint();
-            return;
-
-          case "ArrowUp":
-            event.preventDefault();
-            this.autocompleteSelectedIndex = Math.max(this.autocompleteSelectedIndex - 1, 0);
-            this.renderAutocompleteHint();
-            return;
-
-          case "Enter":
-            event.preventDefault();
-            // Add the selected suggestion as a filter
-            if (
-              this.autocompleteSelectedIndex >= 0 &&
-              this.autocompleteFilterType &&
-              this.autocompleteSuggestions[this.autocompleteSelectedIndex]
-            ) {
-              this.addFilter(this.autocompleteFilterType, this.autocompleteSuggestions[this.autocompleteSelectedIndex]);
-              // Clear the input after the command and show resources
-              const commandMatch = this.input?.value.match(/^\/(\w+)/);
-              if (commandMatch && this.input) {
-                this.input.value = `/${commandMatch[1]} `;
-                this.commandSearchQuery = "";
-                this.autocompleteFilterType = null;
-                this.autocompleteSuggestions = [];
-                this.autocompleteSelectedIndex = -1;
-                this.handleInput();
-              }
-            }
-            return;
-
-          case "Escape":
-            event.preventDefault();
-            if (this.input) {
-              this.input.value = "";
-            }
-            this.isCommandMode = false;
-            this.activeCommand = null;
-            this.commandSearchQuery = "";
-            this.autocompleteFilterType = null;
-            this.autocompleteSuggestions = [];
-            this.autocompleteSelectedIndex = -1;
-            this.handleInput();
-            return;
-        }
-      }
-
-      // If we have an active command with search query, navigate through resources
-      if (this.activeCommand && this.commandSearchQuery) {
-        switch (event.key) {
-          case "Escape":
-            event.preventDefault();
-            if (this.input) {
-              this.input.value = "";
-            }
-            this.isCommandMode = false;
-            this.activeCommand = null;
-            this.commandSearchQuery = "";
-            this.handleInput();
-            return;
-
-          case "ArrowDown":
-            event.preventDefault();
-            this.selectedIndex = Math.min(this.selectedIndex + 1, this.results.length - 1);
-            this.renderCommandResourceList();
-            this.scrollToSelected();
-            return;
-
-          case "ArrowUp":
-            event.preventDefault();
-            this.selectedIndex = Math.max(this.selectedIndex - 1, 0);
-            this.renderCommandResourceList();
-            this.scrollToSelected();
-            return;
-
-          case "Enter":
-            event.preventDefault();
-            if (this.results[this.selectedIndex]) {
-              this.executeCommandOnResource(this.results[this.selectedIndex].resource);
-            }
-            return;
-        }
-      } else {
-        // Navigating through command list
-        switch (event.key) {
-          case "Tab":
-            event.preventDefault();
-            // Autocomplete the selected command
-            this.autocompleteCommand();
-            return;
-
-          case "Escape":
-            event.preventDefault();
-            if (this.input) {
-              this.input.value = "";
-            }
-            this.isCommandMode = false;
-            this.handleInput();
-            return;
-
-          case "ArrowDown":
-            event.preventDefault();
-            this.selectedCommandIndex = Math.min(this.selectedCommandIndex + 1, this.availableCommands.length - 1);
-            this.renderCommandList();
-            return;
-
-          case "ArrowUp":
-            event.preventDefault();
-            this.selectedCommandIndex = Math.max(this.selectedCommandIndex - 1, 0);
-            this.renderCommandList();
-            return;
-
-          case "Enter":
-            event.preventDefault();
-            this.executeCommand(this.selectedCommandIndex);
-            return;
-        }
-      }
+    // Clusters are found by name without typing /cluster first.
+    if (words.length > 0 || !this.inCluster) {
+      rows.push(...this.clusterRows(words));
     }
 
-    // Check if we're in autocomplete mode (for filter tags like kind:, namespace:)
-    if (this.autocompleteSuggestions.length > 0) {
-      switch (event.key) {
-        case "Tab":
-          event.preventDefault();
-          // Cycle through suggestions
-          this.autocompleteSelectedIndex = (this.autocompleteSelectedIndex + 1) % this.autocompleteSuggestions.length;
-          this.renderAutocompleteHint();
-          return;
+    return {
+      rows,
+      empty: words.length > 0 ? `No command or cluster matches "${text}"` : "No clusters in the catalog",
+      placeholder: this.inCluster ? "Type a command" : "Switch cluster · / for commands",
+    };
+  }
 
-        case "Enter":
-          event.preventDefault();
-          // Add the selected suggestion as a filter
-          if (
-            this.autocompleteSelectedIndex >= 0 &&
-            this.autocompleteFilterType &&
-            this.autocompleteSuggestions[this.autocompleteSelectedIndex]
-          ) {
-            this.addFilter(this.autocompleteFilterType, this.autocompleteSuggestions[this.autocompleteSelectedIndex]);
-          }
-          return;
+  private clusterView(text: string): View {
+    return {
+      rows: this.clusterRows(searchTerms(text)),
+      empty: text ? `No cluster matches "${text}"` : "No clusters in the catalog",
+      context: "/cluster: Switch to another cluster",
+      placeholder: "",
+    };
+  }
 
-        case "Escape":
-          event.preventDefault();
+  private clusterRows(terms: string[]): Row[] {
+    // "/cluster" itself matches every cluster.
+    const words = terms.filter((term) => !"cluster".startsWith(term) || term.length < 3);
+    const matching = this.clusters.filter((cluster) =>
+      words.every((word) => cluster.name.toLowerCase().includes(word)),
+    );
+    // The current cluster goes last: it is rarely the one wanted.
+    const ordered = [
+      ...matching.filter((cluster) => cluster.id !== this.currentClusterId),
+      ...matching.filter((cluster) => cluster.id === this.currentClusterId),
+    ];
+
+    return ordered.map((cluster) => {
+      const current = cluster.id === this.currentClusterId;
+
+      return {
+        key: `cluster:${cluster.id}`,
+        section: "Clusters",
+        title: cluster.name,
+        ranges: matchRanges(cluster.name, words),
+        badge: "cluster",
+        meta: cluster.meta,
+        aside: current ? "current" : undefined,
+        enterLabel: current ? "Close" : "Switch",
+        run: () => {
+          if (!current) NavigationService.navigateToCluster(cluster.id);
           this.close();
-          return;
-      }
-    }
-
-    // Normal navigation mode
-    switch (event.key) {
-      case "Tab":
-        event.preventDefault();
-        // Autocomplete filter names (kind:, namespace:, node:)
-        this.autocompleteFilterName();
-        break;
-
-      case "Escape":
-        event.preventDefault();
-        this.close();
-        break;
-
-      case "ArrowDown":
-        event.preventDefault();
-        this.selectedIndex = Math.min(this.selectedIndex + 1, this.results.length - 1);
-        this.renderResults();
-        this.scrollToSelected();
-        break;
-
-      case "ArrowUp":
-        event.preventDefault();
-        this.selectedIndex = Math.max(this.selectedIndex - 1, 0);
-        this.renderResults();
-        this.scrollToSelected();
-        break;
-
-      case "Enter":
-        event.preventDefault();
-        this.selectResult(this.selectedIndex);
-        break;
-    }
+        },
+      };
+    });
   }
 
-  private renderCommandList() {
-    if (!this.resultsList) return;
+  private actionsView(resource: K8sResource): View {
+    const query = this.input.value.toLowerCase();
+    const kubectl = this.kubectlCommand(resource);
+    const actions: Row[] = [
+      {
+        key: "action:open",
+        title: "Open details",
+        enterLabel: "Open",
+        run: () => this.openResource(resource),
+      },
+      ...(resource.kind === "Pod"
+        ? [{ key: "action:logs", title: "Show logs", enterLabel: "Show logs", run: () => this.showLogs(resource) }]
+        : []),
+      {
+        key: "action:copy-name",
+        title: "Copy name",
+        meta: resource.name,
+        enterLabel: "Copy",
+        run: () => this.copy(resource.name, "Name"),
+      },
+      {
+        key: "action:copy-kubectl",
+        title: "Copy kubectl command",
+        meta: kubectl,
+        enterLabel: "Copy",
+        run: () => this.copy(kubectl, "kubectl command"),
+      },
+      {
+        key: "action:delete",
+        title: "Delete…",
+        danger: true,
+        enterLabel: "Delete…",
+        run: () => this.confirmDelete(resource),
+      },
+    ];
 
-    this.resultsList.innerHTML = "";
+    return {
+      rows: actions.filter((action) => !query || action.title.toLowerCase().includes(query)),
+      empty: `No action matches "${this.input.value}"`,
+      context: describeResource(resource),
+      placeholder: "Choose an action",
+    };
+  }
 
-    const query = this.input?.value.substring(1).toLowerCase() || "";
+  private confirmDeleteView(resource: K8sResource): View {
+    return {
+      rows: [
+        { key: "confirm:cancel", title: "Cancel", enterLabel: "Cancel", run: () => this.back() },
+        {
+          key: "confirm:delete",
+          title: `Delete ${describeResource(resource)}`,
+          danger: true,
+          enterLabel: "Delete",
+          run: () => this.deleteResource(resource),
+        },
+      ],
+      context: `Delete ${describeResource(resource)}? This cannot be undone.`,
+      placeholder: "Enter cancels · ↓ then Enter deletes",
+    };
+  }
 
-    // Filter commands based on query - support space-separated search terms
-    const searchTerms = query.split(/\s+/).filter((term) => term.length > 0);
+  private resourceRow(resource: K8sResource, terms: string[], command: CommandDefinition | undefined): Row {
+    const row: Row = {
+      key: resourceKey(resource),
+      title: resource.name,
+      ranges: matchRanges(resource.name, terms),
+      badge: resource.kind,
+      meta: [resource.namespace, resource.nodeName && `on ${resource.nodeName}`].filter(Boolean).join(" · "),
+      resource,
+      enterLabel: "Open",
+      run: () => this.openResource(resource),
+      tab: { label: "Actions", run: () => this.showActions(resource) },
+    };
 
-    const filteredCommands = this.availableCommands.filter((cmd) => {
-      const label = cmd.label.toLowerCase();
-      const description = cmd.description.toLowerCase();
-
-      // All search terms must match either label or description
-      return searchTerms.every((term) => label.includes(term) || description.includes(term));
-    });
-
-    if (filteredCommands.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "k-menu-empty";
-      empty.textContent = "No commands found";
-      this.resultsList.appendChild(empty);
-      return;
+    if (command?.name === "logs") {
+      row.enterLabel = "Show logs";
+      row.run = () => this.showLogs(resource);
+    } else if (command?.name === "delete") {
+      row.enterLabel = "Delete…";
+      row.run = () => this.confirmDelete(resource);
     }
 
-    filteredCommands.forEach((cmd, index) => {
-      const item = document.createElement("div");
-      item.className = "k-menu-result-item";
-      if (index === this.selectedCommandIndex) {
-        item.classList.add("selected");
+    return row;
+  }
+
+  private emptyMessage(text: string, command: CommandDefinition | undefined): string {
+    if (this.loadState === "error") {
+      return `Could not load the cluster's resources: ${this.loadError}. Run /refresh to try again.`;
+    }
+
+    if (this.allResources.length === 0) {
+      return this.loadState === "loading" ? "Loading resources…" : "This cluster has no resources to show";
+    }
+
+    const what = command?.kinds ? "pods" : "resources";
+
+    if (!text) {
+      return `No ${what} match the filters`;
+    }
+
+    return `No ${what} match "${text}"`;
+  }
+
+  private recentUids(): string[] {
+    return this.currentClusterId ? this.recent.get(this.currentClusterId) : [];
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering
+
+  private render() {
+    if (!this.isOpen) return;
+
+    const view = this.computeView();
+
+    this.rows = view.rows;
+
+    if (!this.rows.some((row) => row.key === this.selectedKey)) {
+      this.selectedKey = this.rows[0]?.key ?? null;
+    }
+
+    this.input.placeholder = view.placeholder;
+    this.renderChips();
+
+    this.contextBar.hidden = !view.context;
+    this.contextBar.textContent = view.context ?? "";
+    this.contextBar.classList.toggle("km-danger", this.mode.name === "confirm-delete");
+
+    this.list.replaceChildren();
+
+    if (this.rows.length === 0) {
+      const empty = document.createElement("div");
+
+      empty.className = "km-empty";
+
+      if (view.loading) {
+        const spinner = document.createElement("div");
+
+        spinner.className = "km-spinner";
+        empty.appendChild(spinner);
       }
 
-      const title = document.createElement("div");
-      title.className = "k-menu-result-title";
-      title.textContent = `/${cmd.label}`;
+      empty.appendChild(document.createTextNode(view.empty ?? ""));
+      this.list.appendChild(empty);
+    }
 
+    let section: string | undefined;
+
+    this.rows.forEach((row, index) => {
+      if (row.section && row.section !== section) {
+        const heading = document.createElement("div");
+
+        heading.className = "km-section";
+        heading.textContent = row.section;
+        this.list.appendChild(heading);
+      }
+
+      section = row.section;
+      this.list.appendChild(this.renderRow(row, index));
+    });
+
+    this.statusBar.textContent = this.busy ?? this.actionError ?? view.status ?? "";
+    this.statusBar.classList.toggle("km-error", !this.busy && !!this.actionError);
+
+    this.updateSelection();
+  }
+
+  private renderRow(row: Row, index: number): HTMLElement {
+    const element = document.createElement("div");
+
+    element.className = row.danger ? "km-row km-danger" : "km-row";
+    element.id = `k-menu-row-${index}`;
+    element.dataset.key = row.key;
+    element.setAttribute("role", "option");
+
+    const main = document.createElement("div");
+    const title = document.createElement("div");
+
+    main.className = "km-row-main";
+    title.className = "km-title";
+    appendHighlighted(title, row.title, row.ranges ?? []);
+    main.appendChild(title);
+
+    if (row.badge || row.meta) {
       const meta = document.createElement("div");
-      meta.className = "k-menu-result-meta";
-      meta.textContent = cmd.description;
 
-      if (cmd.requiresResource) {
+      meta.className = "km-meta";
+
+      if (row.badge) {
         const badge = document.createElement("span");
-        badge.className = "k-menu-result-kind";
-        badge.textContent = cmd.resourceTypes?.join(", ") || "Requires selection";
-        badge.style.marginLeft = "8px";
+
+        badge.className = "km-badge";
+        badge.textContent = row.badge;
         meta.appendChild(badge);
       }
 
-      item.appendChild(title);
-      item.appendChild(meta);
+      if (row.meta) meta.appendChild(document.createTextNode(row.meta));
+      main.appendChild(meta);
+    }
 
-      item.addEventListener("click", () => {
-        this.executeCommand(index);
-      });
+    element.appendChild(main);
 
-      this.resultsList!.appendChild(item);
-    });
-  }
+    if (row.aside) {
+      const aside = document.createElement("div");
 
-  private renderCommandResourceList() {
-    if (!this.resultsList || !this.activeCommand) return;
+      aside.className = "km-aside";
+      aside.textContent = row.aside;
+      element.appendChild(aside);
+    }
 
-    this.resultsList.innerHTML = "";
-
-    // Filter resources based on command requirements and search query
-    let filteredResources = this.allResources;
-
-    // Apply active filters first (kind, namespace, node, etc.)
-    this.activeFilters.forEach((filter) => {
-      switch (filter.type) {
-        case "kind":
-          filteredResources = filteredResources.filter((r) => r.kind.toLowerCase() === filter.value.toLowerCase());
-          break;
-        case "namespace":
-          filteredResources = filteredResources.filter(
-            (r) => r.namespace?.toLowerCase() === filter.value.toLowerCase(),
-          );
-          break;
-        case "node":
-          filteredResources = filteredResources.filter(
-            (r) => r.kind === "Node" && r.name.toLowerCase() === filter.value.toLowerCase(),
-          );
-          break;
+    // Following the pointer only when it moves keeps a list that scrolls under
+    // a resting pointer from taking the keyboard's selection.
+    element.addEventListener("mousemove", () => {
+      if (this.selectedKey !== row.key) {
+        this.selectedKey = row.key;
+        this.updateSelection(false);
       }
     });
-
-    // Filter by resource type if command requires specific types
-    if (this.activeCommand.resourceTypes) {
-      filteredResources = filteredResources.filter((r) => this.activeCommand!.resourceTypes!.includes(r.kind));
-    }
-
-    // Filter by search query
-    if (this.commandSearchQuery) {
-      const searchQuery = this.commandSearchQuery.toLowerCase();
-      filteredResources = filteredResources.filter(
-        (r) =>
-          r.name.toLowerCase().includes(searchQuery) ||
-          r.namespace?.toLowerCase().includes(searchQuery) ||
-          r.kind.toLowerCase().includes(searchQuery),
-      );
-    }
-
-    // Limit results
-    filteredResources = filteredResources.slice(0, 50);
-
-    if (filteredResources.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "k-menu-empty";
-      empty.textContent = `No ${this.activeCommand.resourceTypes?.join(", ") || "resources"} found matching "${this.commandSearchQuery}"`;
-      this.resultsList.appendChild(empty);
-      return;
-    }
-
-    // Show command header
-    const header = document.createElement("div");
-    header.style.cssText = `
-      padding: 8px 16px;
-      font-size: 12px;
-      color: #888;
-      border-bottom: 1px solid #333;
-      background: #1a1a1a;
-    `;
-    header.textContent = `/${this.activeCommand.label.toLowerCase()} - Select a ${this.activeCommand.resourceTypes?.join(" or ") || "resource"}`;
-    this.resultsList.appendChild(header);
-
-    filteredResources.forEach((resource, index) => {
-      const item = document.createElement("div");
-      item.className = "k-menu-result-item";
-      if (index === this.selectedIndex) {
-        item.classList.add("selected");
-      }
-
-      const title = document.createElement("div");
-      title.className = "k-menu-result-title";
-      title.textContent = resource.name;
-
-      const meta = document.createElement("div");
-      meta.className = "k-menu-result-meta";
-
-      const kindBadge = document.createElement("span");
-      kindBadge.className = "k-menu-result-kind";
-      kindBadge.textContent = resource.kind;
-
-      meta.appendChild(kindBadge);
-
-      if (resource.namespace) {
-        const nsBadge = document.createElement("span");
-        nsBadge.className = "k-menu-result-namespace";
-        nsBadge.textContent = resource.namespace;
-        meta.appendChild(nsBadge);
-      }
-
-      item.appendChild(title);
-      item.appendChild(meta);
-
-      item.addEventListener("click", () => {
-        this.executeCommandOnResource(resource);
-      });
-
-      this.resultsList!.appendChild(item);
+    element.addEventListener("click", () => {
+      void this.activate(row);
+      this.input.focus();
     });
 
-    // Update results for keyboard navigation
-    this.results = filteredResources.map((resource) => ({
-      resource,
-      displayText: this.getDisplayText(resource),
-      matchScore: 1,
-    }));
-    this.selectedIndex = 0;
+    return element;
   }
 
-  private executeCommandOnResource(resource: KubeResource) {
-    if (!this.activeCommand) return;
+  private renderChips() {
+    this.chips.replaceChildren(
+      ...this.filters.map((filter) => {
+        const chip = document.createElement("span");
+        const label = document.createElement("b");
+        const remove = document.createElement("button");
 
-    console.log("[K-MENU] Executing command on resource:", this.activeCommand.id, resource);
+        chip.className = "km-chip";
+        label.textContent = `${filter.type}:`;
+        chip.append(label, filter.value);
+        remove.type = "button";
+        remove.textContent = "×";
+        remove.title = `Remove ${filter.type}:${filter.value}`;
+        remove.addEventListener("click", () => {
+          this.filters = this.filters.filter((other) => other !== filter);
+          this.selectedKey = null;
+          this.render();
+          this.input.focus();
+        });
+        chip.appendChild(remove);
 
-    // Check if resource type matches
-    if (this.activeCommand.resourceTypes && !this.activeCommand.resourceTypes.includes(resource.kind)) {
-      alert(`This command only works with ${this.activeCommand.resourceTypes.join(", ")} resources`);
-      return;
-    }
-
-    this.activeCommand.execute(resource);
-    this.close();
-  }
-
-  private autocompleteFilterName() {
-    if (!this.input) return;
-
-    const query = this.input.value.toLowerCase();
-
-    // Only autocomplete if we're not already in a filter (no colon yet)
-    if (query.includes(":")) return;
-
-    // Available filter names
-    const filterNames = ["kind:", "namespace:", "node:"];
-
-    // Find matching filter names
-    const matches = filterNames.filter((name) => name.toLowerCase().startsWith(query));
-
-    if (matches.length > 0) {
-      // Autocomplete with the first match
-      this.input.value = matches[0];
-      console.log("[K-MENU] Autocompleted filter name to:", matches[0]);
-      this.handleInput();
-    }
-  }
-
-  private autocompleteCommand() {
-    const query = this.input?.value.substring(1).toLowerCase() || "";
-
-    // Get filtered commands with space-separated search
-    const searchTerms = query.split(/\s+/).filter((term) => term.length > 0);
-
-    const filteredCommands = this.availableCommands.filter((cmd) => {
-      const label = cmd.label.toLowerCase();
-      const description = cmd.description.toLowerCase();
-
-      return searchTerms.every((term) => label.includes(term) || description.includes(term));
-    });
-
-    // Get the currently selected command
-    const command = filteredCommands[this.selectedCommandIndex];
-
-    if (command && this.input) {
-      // Autocomplete the input with the selected command
-      this.input.value = `/${command.label}`;
-      console.log("[K-MENU] Autocompleted to:", command.label);
-
-      // Update the command list to reflect the new input
-      this.handleInput();
-    }
-  }
-
-  private executeCommand(index: number) {
-    const query = this.input?.value.substring(1).toLowerCase() || "";
-    console.log("[K-MENU] executeCommand called with index:", index, "query:", query);
-    console.log("[K-MENU] Total available commands:", this.availableCommands.length);
-
-    // Filter with space-separated search
-    const searchTerms = query.split(/\s+/).filter((term) => term.length > 0);
-
-    const filteredCommands = this.availableCommands.filter((cmd) => {
-      const label = cmd.label.toLowerCase();
-      const description = cmd.description.toLowerCase();
-
-      return searchTerms.every((term) => label.includes(term) || description.includes(term));
-    });
-
-    console.log(
-      "[K-MENU] Filtered commands:",
-      filteredCommands.length,
-      filteredCommands.map((c) => c.label),
+        return chip;
+      }),
     );
+  }
 
-    const command = filteredCommands[index];
-    if (!command) {
-      console.warn("[K-MENU] No command found at index", index);
-      return;
+  private updateSelection(scroll = true) {
+    const index = this.rows.findIndex((row) => row.key === this.selectedKey);
+
+    for (const element of this.list.querySelectorAll<HTMLElement>(".km-row")) {
+      const selected = element.dataset.key === this.selectedKey;
+
+      element.classList.toggle("km-selected", selected);
+      element.setAttribute("aria-selected", String(selected));
+
+      if (selected && scroll) element.scrollIntoView({ block: "nearest" });
     }
 
-    console.log("[K-MENU] Executing command:", command.id, command.label);
-
-    // If command requires a resource, check if we have one selected
-    if (command.requiresResource) {
-      const selectedResult = this.results[this.selectedIndex];
-      if (!selectedResult) {
-        alert("Please select a resource first (use up/down arrows and Enter to select)");
-        if (this.input) {
-          this.input.value = "";
-        }
-        this.isCommandMode = false;
-        this.handleInput();
-        return;
-      }
-
-      // Check if resource type matches
-      if (command.resourceTypes && !command.resourceTypes.includes(selectedResult.resource.kind)) {
-        alert(`This command only works with ${command.resourceTypes.join(", ")} resources`);
-        return;
-      }
-
-      command.execute(selectedResult.resource);
+    if (index >= 0) {
+      this.input.setAttribute("aria-activedescendant", `k-menu-row-${index}`);
     } else {
-      command.execute();
+      this.input.removeAttribute("aria-activedescendant");
     }
 
-    this.close();
+    this.renderFooter(this.rows[index]);
   }
 
-  private scrollToSelected() {
-    const selected = this.resultsList?.querySelector(".selected");
-    if (selected) {
-      selected.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  private renderFooter(row: Row | undefined) {
+    const preferences = KMenuPreferencesStore.getInstanceOrCreate<KMenuPreferencesStore>();
+    const hints: Array<[string, string]> = [];
+
+    if (this.rows.length > 1) hints.push(["↑↓", "Select"]);
+    if (row) hints.push(["↵", row.enterLabel]);
+    if (row?.tab) hints.push(["Tab", row.tab.label]);
+    if (this.mode.name === "search" && this.filters.length > 0 && !this.input.value) {
+      hints.push(["⌫", "Remove filter"]);
+    }
+    hints.push(["Esc", this.escLabel()]);
+    hints.push([displayShortcut(preferences.keyboardShortcut || "Cmd+K"), "Close"]);
+
+    this.footer.replaceChildren(
+      ...hints.map(([key, label]) => {
+        const hint = document.createElement("span");
+        const kbd = document.createElement("kbd");
+
+        kbd.textContent = key;
+        hint.append(kbd, label);
+
+        return hint;
+      }),
+    );
+  }
+
+  private escLabel(): string {
+    if (this.input.value) return "Clear";
+    if (this.mode.name === "confirm-delete") return "Cancel";
+    if (this.mode.name === "actions") return "Back";
+    return "Close";
+  }
+
+  // ---------------------------------------------------------------------------
+  // Input
+
+  /**
+   * Turns a kind typed as a prefix ("deploy:", "pod:nginx") into a kind filter
+   * and the rest of the text, in the resource search and after /logs or /delete.
+   */
+  private applyKindPrefix() {
+    if (this.mode.name !== "search" || !this.inCluster || this.allResources.length === 0) return;
+
+    const value = this.input.value;
+    let prefix = "";
+    let text = value;
+    let command: CommandDefinition | undefined;
+
+    if (value.startsWith("/")) {
+      const parsed = this.parseCommand(value.slice(1));
+
+      if (parsed.command?.argument !== "resource") return;
+
+      command = parsed.command;
+      prefix = `/${parsed.command.name} `;
+      text = parsed.argument;
+    }
+
+    const kinds = new Set(this.allResources.map((resource) => resource.kind));
+    const typed = parseKindPrefix(text, kinds);
+
+    if (!typed || (command?.kinds && !command.kinds.includes(typed.kind))) return;
+
+    if (!this.filters.some((filter) => filter.type === "kind" && filter.value === typed.kind)) {
+      this.filters = [...this.filters, { type: "kind", value: typed.kind }];
+    }
+
+    this.input.value = prefix + typed.rest;
+  }
+
+  private onInput() {
+    this.applyKindPrefix();
+
+    // A new query starts at its best match.
+    this.selectedKey = null;
+    this.actionError = null;
+    this.render();
+  }
+
+  private setInput(value: string) {
+    this.input.value = value;
+    this.input.setSelectionRange(value.length, value.length);
+    this.onInput();
+  }
+
+  private moveSelection(delta: number) {
+    if (this.rows.length === 0) return;
+
+    const index = this.rows.findIndex((row) => row.key === this.selectedKey);
+    const next = Math.max(0, Math.min(this.rows.length - 1, (index < 0 ? 0 : index) + delta));
+
+    this.selectedKey = this.rows[next].key;
+    this.updateSelection();
+  }
+
+  private onKeyDown(event: KeyboardEvent) {
+    const row = this.rows.find((candidate) => candidate.key === this.selectedKey);
+
+    switch (event.key) {
+      case "ArrowDown":
+      case "ArrowUp":
+        event.preventDefault();
+        this.moveSelection(event.key === "ArrowDown" ? 1 : -1);
+        return;
+
+      case "PageDown":
+      case "PageUp":
+        event.preventDefault();
+        this.moveSelection(event.key === "PageDown" ? 10 : -10);
+        return;
+
+      case "n":
+      case "p":
+        // Ctrl+N / Ctrl+P, as in Emacs and most pickers.
+        if (event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          this.moveSelection(event.key === "n" ? 1 : -1);
+        }
+        return;
+
+      case "Enter":
+        event.preventDefault();
+
+        if ((event.metaKey || event.ctrlKey) && row?.resource && this.mode.name === "search") {
+          this.showActions(row.resource);
+        } else if (row) {
+          void this.activate(row);
+        }
+        return;
+
+      case "Tab":
+        event.preventDefault();
+        if (!event.shiftKey && row?.tab && !this.busy) row.tab.run();
+        return;
+
+      case "ArrowRight":
+        if (this.input.selectionStart === this.input.value.length && row?.resource && this.mode.name === "search") {
+          event.preventDefault();
+          this.showActions(row.resource);
+        }
+        return;
+
+      case "ArrowLeft":
+        if (this.mode.name !== "search" && !this.input.value) {
+          event.preventDefault();
+          this.back();
+        }
+        return;
+
+      case "Backspace":
+        if (this.input.value) return;
+
+        if (this.mode.name !== "search") {
+          event.preventDefault();
+          this.back();
+        } else if (this.filters.length > 0) {
+          event.preventDefault();
+          this.filters = this.filters.slice(0, -1);
+          this.selectedKey = null;
+          this.render();
+        }
+        return;
+
+      case "Escape":
+        event.preventDefault();
+        event.stopPropagation();
+
+        if (this.input.value) {
+          this.setInput("");
+        } else if (this.mode.name !== "search") {
+          this.back();
+        } else {
+          this.close();
+        }
+        return;
     }
   }
 
-  private selectResult(index: number) {
-    const result = this.results[index];
-    if (!result) return;
-
-    console.log("[K-MENU] Selected resource:", result.resource);
-    this.navigateToResource(result.resource);
-    this.close();
-  }
-
-  private navigateToResource(resource: KubeResource) {
-    console.log("[K-MENU] Navigating to resource:", resource);
+  private async activate(row: Row) {
+    if (this.busy) return;
 
     try {
-      // Use stored cluster ID
-      if (!this.currentClusterId) {
-        console.error("[K-MENU] Not in cluster context, cannot navigate to resource");
-        return;
-      }
-
-      // Check if we have an active iframe
-      if (!this.activeIframeSource) {
-        console.error("[K-MENU] Cannot navigate: no active iframe");
-        return;
-      }
-
-      // Send navigation request to cluster iframe
-      console.log("[K-MENU] Sending navigation request to iframe");
-      this.activeIframeSource.postMessage(
-        {
-          type: "k-menu-navigate-to-resource",
-          clusterId: this.currentClusterId,
-          resource: resource,
-        },
-        "*",
-      );
-    } catch (err) {
-      console.error("[K-MENU] Error navigating to resource:", err);
+      await row.run();
+    } catch (error) {
+      console.error("[K-MENU] Action failed:", error);
+      this.busy = null;
+      this.actionError = error instanceof Error ? error.message : String(error);
+      this.render();
     }
   }
 
-  private async deleteResource(resource: KubeResource): Promise<void> {
-    console.log("[K-MENU] Requesting resource deletion from cluster iframe:", resource);
+  // ---------------------------------------------------------------------------
+  // Filters, modes and actions
 
-    if (!this.activeIframeSource) {
-      throw new Error("No active cluster iframe");
+  private addFilter(filter: Filter, prefix: string) {
+    if (!this.filters.some((other) => other.type === filter.type && other.value === filter.value)) {
+      this.filters = [...this.filters, filter];
     }
 
-    await this.requestDeleteResourceFromIframe(this.activeIframeSource, resource as K8sResource);
-    console.log("[K-MENU] Resource deleted successfully");
+    this.setInput(prefix);
   }
 
-  private async openPodLogs(resource: KubeResource): Promise<void> {
-    console.log("[K-MENU] Requesting logs from cluster iframe:", resource);
+  private showActions(resource: K8sResource) {
+    this.mode = { name: "actions", resource, previousInput: this.input.value };
+    this.input.value = "";
+    this.selectedKey = null;
+    this.actionError = null;
+    this.render();
+  }
 
-    if (!this.activeIframeSource) {
-      throw new Error("No active cluster iframe");
+  private confirmDelete(resource: K8sResource) {
+    const previousInput = this.mode.name === "search" ? this.input.value : this.mode.previousInput;
+
+    this.mode = { name: "confirm-delete", resource, previousInput };
+    this.input.value = "";
+    // Enter right away cancels; deleting takes ↓ first.
+    this.selectedKey = "confirm:cancel";
+    this.actionError = null;
+    this.render();
+  }
+
+  /** From the action menu or the delete confirmation back to the list it came from. */
+  private back() {
+    if (this.mode.name === "search") return;
+
+    const { previousInput, resource } = this.mode;
+
+    this.mode = { name: "search" };
+    this.input.value = previousInput;
+    this.selectedKey = resourceKey(resource);
+    this.actionError = null;
+    this.render();
+  }
+
+  private requireFrame(): { frame: Window; clusterId: string } {
+    if (!this.activeIframeSource || !this.currentClusterId) {
+      throw new Error("Open a cluster first");
     }
 
-    await this.requestLogsFromIframe(this.activeIframeSource, resource as K8sResource);
-    console.log("[K-MENU] Logs opened successfully");
+    return { frame: this.activeIframeSource, clusterId: this.currentClusterId };
   }
 
-  private requestDeleteResourceFromIframe(iframe: Window, resource: K8sResource): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const requestId = Math.random().toString(36).substring(7);
-      const timeout = setTimeout(() => {
-        cleanup();
-        reject(new Error("Delete request timeout"));
-      }, 10000); // 10 second timeout
+  private async whileBusy(message: string, action: () => Promise<unknown>) {
+    this.busy = message;
+    this.actionError = null;
+    this.render();
 
-      const messageHandler = (event: MessageEvent) => {
-        if (event.data?.type === "k-menu-delete-response" && event.data?.requestId === requestId) {
-          cleanup();
-
-          if (event.data.error) {
-            reject(new Error(event.data.error));
-          } else {
-            resolve();
-          }
-        }
-      };
-
-      const cleanup = () => {
-        clearTimeout(timeout);
-        window.removeEventListener("message", messageHandler);
-      };
-
-      window.addEventListener("message", messageHandler);
-
-      // Send delete request to iframe
-      console.log("[K-MENU] Sending delete request to iframe with ID:", requestId);
-      iframe.postMessage(
-        {
-          type: "k-menu-delete-resource",
-          requestId: requestId,
-          resource: resource,
-        },
-        "*",
-      );
-    });
+    try {
+      await action();
+    } finally {
+      this.busy = null;
+    }
   }
 
-  private requestLogsFromIframe(iframe: Window, resource: K8sResource): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const requestId = Math.random().toString(36).substring(7);
-      const timeout = setTimeout(() => {
-        cleanup();
-        reject(new Error("Logs request timeout"));
-      }, 10000); // 10 second timeout
+  private async openResource(resource: K8sResource) {
+    const { frame, clusterId } = this.requireFrame();
 
-      const messageHandler = (event: MessageEvent) => {
-        if (event.data?.type === "k-menu-logs-response" && event.data?.requestId === requestId) {
-          cleanup();
+    await this.whileBusy("Opening…", () =>
+      requestFromFrame(
+        frame,
+        frameRequestTypes.navigate,
+        { clusterId, resource },
+        5000,
+        "The cluster did not open the resource",
+      ),
+    );
+    this.recent.add(clusterId, resource.uid);
+    this.close();
+  }
 
-          if (event.data.error) {
-            reject(new Error(event.data.error));
-          } else {
-            resolve();
-          }
-        }
-      };
+  private async showLogs(resource: K8sResource) {
+    const { frame, clusterId } = this.requireFrame();
 
-      const cleanup = () => {
-        clearTimeout(timeout);
-        window.removeEventListener("message", messageHandler);
-      };
+    await this.whileBusy("Opening logs…", () =>
+      requestFromFrame(frame, frameRequestTypes.logs, { resource }, 10000, "The cluster did not open the logs"),
+    );
+    this.recent.add(clusterId, resource.uid);
+    this.close();
+  }
 
-      window.addEventListener("message", messageHandler);
+  private async deleteResource(resource: K8sResource) {
+    const { frame, clusterId } = this.requireFrame();
 
-      // Send logs request to iframe
-      console.log("[K-MENU] Sending logs request to iframe with ID:", requestId);
-      iframe.postMessage(
-        {
-          type: "k-menu-open-logs",
-          requestId: requestId,
-          resource: resource,
-        },
-        "*",
-      );
-    });
+    await this.whileBusy(`Deleting ${describeResource(resource)}…`, () =>
+      requestFromFrame(frame, frameRequestTypes.delete, { resource }, 15000, "The cluster did not answer in time"),
+    );
+
+    const remaining = this.allResources.filter((other) => other.uid !== resource.uid);
+
+    this.allResources = remaining;
+    this.resourceCache.set(clusterId, remaining);
+    notify("ok", `Deleted ${describeResource(resource)}`);
+    this.close();
+  }
+
+  private async copy(text: string, what: string) {
+    await copyText(text);
+    notify("shortInfo", `${what} copied`);
+    this.close();
+  }
+
+  private kubectlCommand(resource: K8sResource): string {
+    const namespace = resource.namespace ? ` -n ${resource.namespace}` : "";
+
+    return `kubectl get ${resource.kind.toLowerCase()} ${resource.name}${namespace} -o yaml`;
+  }
+
+  private runCommand(command: CommandDefinition) {
+    if (command.name === "refresh") {
+      this.setInput("");
+      void this.loadResources(this.allResources.length > 0);
+    }
   }
 
   public destroy() {
     this.lifetime.abort();
-
-    // Clear debounce timer
-    if (this.searchDebounceTimer !== null) {
-      clearTimeout(this.searchDebounceTimer);
-      this.searchDebounceTimer = null;
-    }
-
-    if (this.container) {
-      this.container.remove();
-    }
+    this.container.remove();
+    this.style.remove();
   }
 }

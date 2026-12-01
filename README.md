@@ -13,11 +13,17 @@ K-Menu provides a fast, keyboard-driven command palette for navigating and manag
 
 ## Features
 
-- **Quick Navigation**: Jump to any Kubernetes resource view instantly
-- **Cluster Switching**: Switch between clusters without leaving your keyboard
-- **Fuzzy Search**: Find what you need with space-separated search terms
-- **Customizable Shortcuts**: Set your preferred keyboard shortcut
-- **Filter Support**: Use filters like `kind:`, `namespace:`, and `node:` to narrow results
+- **Search every resource** of the current cluster, custom resources included,
+  best match first, with kubectl short names (`po`, `deploy`, `svc`) and
+  recently opened resources on top
+- **Filters**: any kind as a prefix (`pod:`, `deploy:`, `certificate:`),
+  `kind:`, `namespace:` (`ns:`) and `node:`, with counts
+- **Actions** on any result: open, logs, copy name or kubectl command, delete
+- **Commands**: `/cluster`, `/logs`, `/delete`, `/refresh`
+- **Shortcut**: ⌘K on macOS, Ctrl+K on Linux and Windows, configurable
+- Follows the Freelens light and dark themes
+
+See [COMMAND_PALETTE.md](COMMAND_PALETTE.md) for the keys and commands.
 
 ## Requirements
 
