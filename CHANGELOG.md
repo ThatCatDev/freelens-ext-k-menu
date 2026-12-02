@@ -1,3 +1,10 @@
+# [2.1.0](https://github.com/ThatCatDev/freelens-ext-k-menu/compare/v2.0.1...v2.1.0) (2026-12-02)
+
+
+### Features
+
+* rework the palette: actions, custom resources, kind prefixes, theme ([#3](https://github.com/ThatCatDev/freelens-ext-k-menu/issues/3)) ([75861d8](https://github.com/ThatCatDev/freelens-ext-k-menu/commit/75861d840b1ed481694295de3e9c4fe9fbe4efb7))
+
 ## [2.0.1](https://github.com/ThatCatDev/freelens-ext-k-menu/compare/v2.0.0...v2.0.1) (2026-11-30)
 
 
