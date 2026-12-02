@@ -1,162 +1,76 @@
-# Command Palette (K-Menu)
+# Using K-Menu
 
-This Freelens extension adds a command palette that can be triggered with **Cmd+K** (Mac) or **Ctrl+K** (Windows/Linux).
+Press **⌘K** on macOS or **Ctrl+K** on Linux and Windows, anywhere in Freelens.
+The shortcut can be changed in Preferences → Extensions → K-Menu; there, "Cmd"
+means the Command key on macOS and Ctrl elsewhere.
 
-## Features
+## Searching a cluster
 
-- **Global Keyboard Shortcut**: Press `Cmd+K` / `Ctrl+K` from anywhere in a cluster context
-- **Real-time Resource Search**: Search across all Kubernetes resources as you type (150ms debounce)
-- **Cluster-Specific Caching**: Resources are cached per cluster for fast subsequent searches
-- **21 Resource Types Supported**: Pods, Deployments, Services, ConfigMaps, Secrets, and more
-- **Fuzzy Matching**: Smart search that matches partial names and kinds
-- **Quick Navigation**: Click any result to navigate to that resource's detail page
-- **Keyboard Controls**:
-  - `Cmd+K` / `Ctrl+K`: Toggle the command palette
-  - `Esc`: Close the palette
-  - Click on any result to navigate
+In a cluster, type to search every resource it has, the custom resources of
+its CRDs included (events are left out). Every word must match; a name match
+ranks above a kind or namespace match, so `redis` lists the redis pods before
+everything else in the `redis` namespace. A word can be a kind or its kubectl
+short name: `po argocd`, `deploy api`, `svc web`. The part of the name that
+matched is highlighted.
 
-## Usage
+With nothing typed, the resources you opened last come first.
 
-1. Navigate to any cluster in Freelens
-2. Press `Cmd+K` (or `Ctrl+K`) to open the command palette
-3. Start typing to search for resources (e.g., "nginx", "pod", "deployment")
-4. Click on any result to navigate to that resource's detail page
-5. Press `Esc` or `Cmd+K` again to close
+### Filters
 
-## Implementation
+| Type                 | Narrows to                                      |
+| -------------------- | ----------------------------------------------- |
+| `kind:`              | one kind (`kind:deploy` finds Deployment)       |
+| `pod:`, `deploy:`, … | any kind of the cluster (`certificate:`)        |
+| `namespace:` / `ns:` | one namespace                                   |
+| `node:`              | the pods running on a node, and the node itself |
 
-The command palette is implemented using vanilla JavaScript (no React dependencies):
+A kind prefix (name, plural or kubectl short name) becomes a `kind:` chip as
+soon as the colon is typed, and what follows it is searched: `deploy:argo`.
+After `kind:`, `namespace:` or `node:` the list shows the values with how many
+resources each matches. Enter or Tab adds the selected one as a chip; Backspace in an empty
+field removes the last chip. Several filters of one type are alternatives
+(`kind:Pod` or `kind:Service`); filters of different types all apply.
 
-- **KMenuPalette** (`src/renderer/components/k-menu-palette.ts`): Main implementation with:
-  - Kubernetes API resource fetching
-  - Cluster-specific in-memory caching
-  - Debounced search (150ms)
-  - Fuzzy matching algorithm
-  - Resource navigation
-- **Integration** (`src/renderer/index.tsx`): Lifecycle management in the extension's `onActivate`/`onDeactivate` hooks
+## Acting on a resource
 
-## How It Works
+| Key                           | Does                              |
+| ----------------------------- | --------------------------------- |
+| ↑ ↓, Ctrl+N / Ctrl+P, PgUp/Dn | Move the selection                |
+| Enter                         | Open the resource's details       |
+| Tab, →, or ⌘/Ctrl+Enter       | Actions for the resource          |
+| Esc                           | Clear the text, go back, or close |
 
-### Resource Loading
+The actions are: open details, show logs (pods), copy the name, copy a
+`kubectl get … -o yaml` command, and delete. Deleting asks first, in the
+palette: Enter cancels, ↓ then Enter deletes.
 
-When you open the command palette in a cluster:
+The footer always shows what Enter, Tab and Esc do at that moment.
 
-1. **Cluster Detection**: Checks if the current URL is in a cluster context (hostname matches `*.renderer.freelens.app`)
-2. **Cache Check**: Looks for cached resources for the current cluster ID
-3. **API Fetching**: If not cached, fetches resources from 21 different Kubernetes API endpoints in parallel:
-   - Core resources: Pods, Services, ConfigMaps, Secrets, Namespaces, etc.
-   - Apps: Deployments, StatefulSets, DaemonSets, ReplicaSets
-   - Networking: Ingresses, NetworkPolicies
-   - RBAC: Roles, RoleBindings, ClusterRoles, ClusterRoleBindings
-   - Storage: PersistentVolumes, PersistentVolumeClaims, StorageClasses
-   - Jobs: Jobs, CronJobs
-4. **Caching**: Stores all resources in memory per cluster for instant subsequent searches
-5. **Resource Breakdown**: Displays count by resource type (e.g., "5 Pods, 3 Deployments")
+## Commands
 
-### Search Algorithm
+Type `/` for the commands:
 
-The fuzzy matching algorithm searches for your query in:
+| Command         | Does                                       |
+| --------------- | ------------------------------------------ |
+| `/cluster name` | Switch to another cluster                  |
+| `/logs name`    | Pick a pod and open its logs               |
+| `/delete name`  | Pick a resource and delete it (asks first) |
+| `/refresh`      | Load the resources again                   |
 
-- Resource name
-- Resource namespace
-- Resource kind
+`/logs ` and `/delete ` list their resources as soon as the space is typed,
+and take the same filters. A cluster can also be found by typing part of its
+name after `/`, or straight away outside a cluster, where the palette only
+switches clusters. The cluster you are in is marked as current and listed last;
+clusters of the same name show which kubeconfig file they come from.
 
-It performs case-insensitive substring matching and ranks results by relevance.
+## How it works
 
-### Navigation
+The palette lives in Freelens' root window (`src/renderer/components/k-menu-palette.ts`),
+but a cluster's resources only exist in that cluster's frame. The palette asks
+the frame for them, and to open, delete or show logs, by `postMessage`
+(`src/renderer/frame-request.ts`, answered in `src/renderer/index.tsx`). The
+list is cached per cluster: reopening shows it at once and refreshes it in the
+background, keeping the selection.
 
-When you click a result, the extension:
-
-1. Constructs the correct Freelens URL for that resource
-2. Updates `window.location.pathname` to navigate
-3. Closes the command palette
-
-## Customization
-
-### Adding More Resource Types
-
-Edit the `resourceTypes` array in `src/renderer/components/k-menu-palette.ts`:
-
-```typescript
-const resourceTypes = [
-  { kind: "Pod", apiVersion: "v1", plural: "pods", namespaced: true },
-  { kind: "CustomResource", apiVersion: "example.com/v1", plural: "customresources", namespaced: true },
-  // Add your custom resource types here
-];
-```
-
-### Modifying the Search Algorithm
-
-The `searchResources` method in `KMenuPalette` can be customized for different matching strategies:
-
-```typescript
-private searchResources(query: string): KubeResource[] {
-  const lowerQuery = query.toLowerCase();
-  return this.allResources.filter(resource => {
-    // Customize your search logic here
-    return resource.name.toLowerCase().includes(lowerQuery) ||
-           resource.namespace?.toLowerCase().includes(lowerQuery) ||
-           resource.kind.toLowerCase().includes(lowerQuery);
-  });
-}
-```
-
-## Architecture
-
-### Vanilla JavaScript Implementation
-
-The K-Menu palette is built with vanilla JavaScript and DOM manipulation to avoid dependencies on Freelens's global React instance. This ensures:
-
-- No conflicts with Freelens's internal React version
-- Predictable behavior across Freelens versions
-- Minimal bundle size impact
-
-### State Management
-
-The `KMenuPalette` class manages all state internally:
-
-- `isOpen`: Boolean flag for modal visibility
-- `resourceCache`: Map of cluster ID → resources array
-- `currentClusterId`: Active cluster identifier
-- `allResources`: Flattened array of all resources for current cluster
-- `searchDebounceTimer`: Timer ID for debounced search
-
-### Lifecycle
-
-1. **Initialization** (`src/renderer/index.tsx`):
-   - Extension activates via `onActivate()` hook
-   - Creates `KMenuPalette` instance
-   - Waits for DOM ready state
-   - Registers global keyboard listener
-
-2. **Cleanup** (`src/renderer/index.tsx`):
-   - Extension deactivates via `onDeactivate()` hook
-   - Calls `kMenuPalette.destroy()`
-   - Removes all window and document listeners (through an `AbortController`):
-     Freelens 2 unloads and reloads extensions without a restart
-   - Cleans up DOM elements
-
-## Future Enhancements
-
-Potential features to add:
-
-1. **Keyboard Navigation**: Arrow keys (↑/↓) to navigate search results, Enter to select
-2. **Command Actions**: Multi-action support (e.g., "delete pod nginx", "restart deployment api")
-3. **Recent Items**: Track and show recently accessed resources at the top
-4. **Namespace Filtering**: Quick filter by namespace (e.g., "ns:default pod")
-5. **Better Fuzzy Matching**: Implement Levenshtein distance or other advanced fuzzy algorithms
-6. **Resource Actions Menu**: Right-click or hover to show quick actions (delete, edit, describe)
-7. **CRD Support**: Dynamically discover and search Custom Resource Definitions
-8. **Cross-Cluster Search**: Search across multiple connected clusters
-9. **Result Ranking**: Score results by relevance (exact match > prefix > substring)
-10. **Resource Icons**: Show resource type icons next to results
-11. **Syntax Highlighting**: Highlight matched portions of the search query in results
-
-## Development
-
-To modify the command palette:
-
-1. In Freelens, install this checkout's directory from the Extensions page
-2. Run `pnpm dev`
-3. Edit the components in `src/renderer/components/`; every rebuild reloads the
-   extension in Freelens
+Searching, ranking and filters are pure functions in `src/renderer/search.ts`,
+with tests next to them.

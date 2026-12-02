@@ -2,6 +2,7 @@ import { Renderer } from "@freelensapp/extensions";
 import { observer } from "mobx-react";
 import React from "react";
 import { KMenuPreferencesStore } from "../../common/store";
+import { displayShortcut, shortcutFromEvent } from "../shortcut";
 
 const {
   Component: { Checkbox },
@@ -18,28 +19,21 @@ export const KMenuPreferenceInput = observer(() => {
     e.preventDefault();
     e.stopPropagation();
 
-    // Build the shortcut string from the event
-    const modifiers: string[] = [];
-
-    if (e.metaKey) modifiers.push("Cmd");
-    if (e.ctrlKey) modifiers.push("Ctrl");
-    if (e.altKey) modifiers.push("Alt");
-    if (e.shiftKey) modifiers.push("Shift");
-
-    // Get the key (ignore modifier keys themselves)
-    const key = e.key;
-    if (["Meta", "Control", "Alt", "Shift"].includes(key)) {
-      return; // Don't save if only modifiers are pressed
+    if (e.key === "Escape") {
+      setIsRecording(false);
+      return;
     }
 
-    // Format the key nicely
-    const formattedKey = key.length === 1 ? key.toUpperCase() : key;
-    const shortcut = [...modifiers, formattedKey].join("+");
+    // Undefined while only modifiers are held.
+    const shortcut = shortcutFromEvent(e.nativeEvent);
 
-    console.log(`[K-MENU-PREFERENCES] Keyboard shortcut captured: ${shortcut}`);
-    preferences.keyboardShortcut = shortcut;
-    setIsRecording(false);
+    if (shortcut) {
+      preferences.keyboardShortcut = shortcut;
+      setIsRecording(false);
+    }
   };
+
+  const current = preferences.keyboardShortcut || "Cmd+K";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
@@ -58,7 +52,7 @@ export const KMenuPreferenceInput = observer(() => {
           type="text"
           readOnly
           placeholder="Click and press keys..."
-          value={isRecording ? "Press keys..." : preferences.keyboardShortcut || "Cmd+K"}
+          value={isRecording ? "Press keys…" : displayShortcut(current)}
           onFocus={() => setIsRecording(true)}
           onBlur={() => setIsRecording(false)}
           onKeyDown={handleKeyDown}
@@ -66,16 +60,18 @@ export const KMenuPreferenceInput = observer(() => {
           style={{
             padding: "8px 12px",
             borderRadius: "4px",
-            border: "1px solid #444",
-            backgroundColor: preferences.enabled ? (isRecording ? "#2a2a2a" : "#1a1a1a") : "#0a0a0a",
-            color: preferences.enabled ? "#fff" : "#666",
+            border: "1px solid var(--inputControlBorder, #444)",
+            backgroundColor: "var(--inputControlBackground, #1a1a1a)",
+            color: "var(--textColorPrimary, #fff)",
+            opacity: preferences.enabled ? 1 : 0.5,
             fontSize: "14px",
-            outline: isRecording ? "2px solid #4a9eff" : "none",
+            outline: isRecording ? "2px solid var(--primary, #4a9eff)" : "none",
             cursor: preferences.enabled ? "pointer" : "not-allowed",
           }}
         />
-        <span style={{ fontSize: "12px", color: "#888" }}>
-          Click the input and press your desired key combination (e.g., Cmd+K, Ctrl+Shift+P)
+        <span style={{ fontSize: "12px", color: "var(--textColorSecondary, #888)" }}>
+          Click the field and press a key combination; Esc cancels. Cmd is the Command key on macOS and Ctrl on Linux
+          and Windows.
         </span>
       </div>
     </div>

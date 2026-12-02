@@ -7,6 +7,7 @@ import { Renderer } from "@freelensapp/extensions";
 import { KMenuPreferencesStore } from "../common/store";
 import { withPreferenceErrorBoundary } from "./components/error-boundary";
 import { KMenuPalette } from "./components/k-menu-palette";
+import { type FrameRequestType, frameRequestTypes, responseType } from "./frame-request";
 import { KMenuPreferenceHint, KMenuPreferenceInput } from "./preferences/k-menu-preference";
 import { K8sResourceService } from "./services/k8s-resource-service";
 import { LogsService } from "./services/logs-service";
@@ -107,7 +108,15 @@ export default class KMenuRenderer extends Renderer.LensExtension {
       { signal },
     );
 
-    // Listen for resource requests from parent window
+    // Requests from the palette in the root window, answered with
+    // `<response type>` and the same request id. See frame-request.ts.
+    const handlers: Record<FrameRequestType, (data: any) => Promise<Record<string, unknown> | void>> = {
+      [frameRequestTypes.list]: async () => ({ resources: await K8sResourceService.getAllResources() }),
+      [frameRequestTypes.delete]: async (data) => K8sResourceService.deleteResource(data.resource),
+      [frameRequestTypes.navigate]: async (data) => NavigationService.navigateToResource(data.clusterId, data.resource),
+      [frameRequestTypes.logs]: async (data) => LogsService.openPodLogs(data.resource),
+    };
+
     window.addEventListener(
       "message",
       async (event: MessageEvent) => {
@@ -117,123 +126,23 @@ export default class KMenuRenderer extends Renderer.LensExtension {
           return;
         }
 
-        // Handle get resources request
-        if (event.data?.type === "k-menu-get-resources") {
-          console.log("[K-MENU-IFRAME] Received resource request from parent");
+        const type = event.data?.type as FrameRequestType;
+        const handler = Object.hasOwn(handlers, type) ? handlers[type] : undefined;
 
-          try {
-            // Fetch resources from stores (which ARE available in cluster iframe)
-            const resources = await K8sResourceService.getAllResources();
-
-            console.log(`[K-MENU-IFRAME] Sending ${resources.length} resources back to parent`);
-
-            // Send resources back to parent
-            event.source?.postMessage(
-              {
-                type: "k-menu-resources-response",
-                requestId: event.data.requestId,
-                resources: resources,
-              },
-              { targetOrigin: "*" } as any,
-            );
-          } catch (err) {
-            console.error("[K-MENU-IFRAME] Error fetching resources:", err);
-
-            // Send error back to parent
-            event.source?.postMessage(
-              {
-                type: "k-menu-resources-response",
-                requestId: event.data.requestId,
-                error: String(err),
-              },
-              { targetOrigin: "*" } as any,
-            );
-          }
+        if (!handler) {
           return;
         }
 
-        // Handle delete resource request
-        if (event.data?.type === "k-menu-delete-resource") {
-          console.log("[K-MENU-IFRAME] Received delete request from parent");
+        let answer: Record<string, unknown>;
 
-          try {
-            // Delete the resource
-            await K8sResourceService.deleteResource(event.data.resource);
-
-            console.log("[K-MENU-IFRAME] Resource deleted successfully");
-
-            // Send success response back to parent
-            event.source?.postMessage(
-              {
-                type: "k-menu-delete-response",
-                requestId: event.data.requestId,
-              },
-              { targetOrigin: "*" } as any,
-            );
-          } catch (err) {
-            console.error("[K-MENU-IFRAME] Error deleting resource:", err);
-
-            // Send error back to parent
-            event.source?.postMessage(
-              {
-                type: "k-menu-delete-response",
-                requestId: event.data.requestId,
-                error: String(err),
-              },
-              { targetOrigin: "*" } as any,
-            );
-          }
-          return;
+        try {
+          answer = { ...(await handler(event.data)) };
+        } catch (err) {
+          console.error(`[K-MENU-IFRAME] ${type} failed:`, err);
+          answer = { error: err instanceof Error ? err.message : String(err) };
         }
 
-        // Handle navigate to resource request
-        if (event.data?.type === "k-menu-navigate-to-resource") {
-          console.log("[K-MENU-IFRAME] Received navigation request from parent:", event.data.resource);
-
-          try {
-            // Navigate to the resource (this happens in the iframe where navigation works)
-            NavigationService.navigateToResource(event.data.clusterId, event.data.resource);
-
-            console.log("[K-MENU-IFRAME] Navigation completed");
-          } catch (err) {
-            console.error("[K-MENU-IFRAME] Error navigating to resource:", err);
-          }
-          return;
-        }
-
-        // Handle open logs request
-        if (event.data?.type === "k-menu-open-logs") {
-          console.log("[K-MENU-IFRAME] Received logs request from parent:", event.data.resource);
-
-          try {
-            // Open logs in the iframe where the log APIs work
-            await LogsService.openPodLogs(event.data.resource);
-
-            console.log("[K-MENU-IFRAME] Logs opened successfully");
-
-            // Send success response back to parent
-            event.source?.postMessage(
-              {
-                type: "k-menu-logs-response",
-                requestId: event.data.requestId,
-              },
-              { targetOrigin: "*" } as any,
-            );
-          } catch (err) {
-            console.error("[K-MENU-IFRAME] Error opening logs:", err);
-
-            // Send error back to parent
-            event.source?.postMessage(
-              {
-                type: "k-menu-logs-response",
-                requestId: event.data.requestId,
-                error: String(err),
-              },
-              { targetOrigin: "*" } as any,
-            );
-          }
-          return;
-        }
+        window.parent.postMessage({ type: responseType(type), requestId: event.data.requestId, ...answer }, "*");
       },
       { signal },
     );

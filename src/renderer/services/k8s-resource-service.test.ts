@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findStoreForKind, toResource } from "./k8s-resource-service";
+import { findStoreForKind, settleWithLimit, toResource } from "./k8s-resource-service";
 
 const store = (kind: string, apiVersionWithGroup: string) => ({ api: { kind, apiVersionWithGroup } });
 
@@ -51,7 +51,37 @@ describe("toResource", () => {
     });
   });
 
+  it("keeps the node a pod runs on", () => {
+    const pod = { kind: "Pod", metadata: { name: "p", uid: "u2", namespace: "web" }, spec: { nodeName: "node-a" } };
+
+    expect(toResource(pod, {})?.nodeName).toBe("node-a");
+  });
+
   it("skips objects without metadata", () => {
     expect(toResource({}, {})).toBeUndefined();
+  });
+});
+
+describe("settleWithLimit", () => {
+  it("runs at most `limit` tasks at once and keeps the order of the results", async () => {
+    let running = 0;
+    let most = 0;
+    const results = await settleWithLimit([5, 1, 4, 2, 3, 0], 2, async (ms) => {
+      running++;
+      most = Math.max(most, running);
+      await new Promise((resolve) => setTimeout(resolve, ms));
+      running--;
+
+      if (ms === 4) throw new Error("four");
+
+      return ms * 10;
+    });
+
+    expect(most).toBe(2);
+    expect(results.map((r) => (r.status === "fulfilled" ? r.value : "x"))).toEqual([50, 10, "x", 20, 30, 0]);
+  });
+
+  it("answers an empty list at once", async () => {
+    expect(await settleWithLimit([], 4, async () => 1)).toEqual([]);
   });
 });
